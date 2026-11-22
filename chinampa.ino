@@ -26,6 +26,7 @@
 #include <LinkHealthRecord.h>     // link diagnosis, see the "LoRa Link-Health Diagnosis" doc
 #include <LinkHealthTracker.h>
 #include <esp_arduino_version.h>
+#include <Preferences.h>          // the system pause survives a reboot (2026-11-23)
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include <esp_core_dump.h>  // crash capture needs the IDF 5 core-dump API (core 3.x); chinampa builds on core 2.0.17 too
 #endif
@@ -99,6 +100,14 @@ Esp32SecretManager secretManager(timeManager);
 // Projects/Annabelle/VitalSigns_Design.pdf.
 VitalSignsTracker vitalSigns;
 const uint32_t FIRMWARE_BUILD = VitalSignsTracker::buildStamp(__DATE__, __TIME__);
+// Firmware version (2026-11-23), like Paula and Annabelle: answered to GetFirmware and printed at boot. It is the
+// release number ProjectWallLabelMaker cuts (GitHub release / tag), so add 1 with every flashed release; the build
+// time (and FIRMWARE_BUILD in the Vital Signs record Annabelle stores) tells two builds of one version apart.
+// 4 = 2026-11-13: core 2.0.17 baseline, confirmed stable in the greenhouse.
+// 5 = 2026-11-23: spill protection - system pause (alerts 11/12/13) and sump ceiling (10) with learned limits,
+//     -99 = no reading, odd sump records rejected, SetFishQFactor/GetFishQFactor, GetFirmware.
+const int firmwareVersion = 5;
+#define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 #define VITAL_SIGNS_GAP_MS 1000                          // after the data packet, so Annabelle has read it
 #define VITAL_SIGNS_INTERVAL_MS (10UL * 60UL * 1000UL)
 unsigned long lastVitalSignsMs = 0;
@@ -127,6 +136,88 @@ uint16_t wifiDropCount = 0;                 // since boot
 uint16_t wifiReconnectCount = 0;            // since boot
 bool wifiDroppedSinceVitals = false;
 uint16_t sumpPullFailStreak = 0;
+
+// ---- Spill protection: system pause (2026-11-23) ----
+// The afternoons of 2026-11-20 and 2026-11-22 FISHTANK's ultrasonic sensor stuck at ~12.6 cm (52 cm of
+// water, "too full") while the tank was really draining. Chinampa believed it, kept the outflow solenoid
+// open with the pump off, the fish tank lost ~12 cm and the sump overflowed for 1.5 h - and nobody was told.
+// The sump sensor cannot be the check: in ~200 normal drain cycles (15-23 Nov) the sump reading never moved
+// (16-17 cm) while the fish tank dropped 2-4 cm. A pure time limit can't be tight either: the solenoid stays
+// open as long as the fish tank is in its band, up to 79 min (49 min of it with the pump off) on normal days.
+// So the two sensors cover for each other, and a time cap is the last resort:
+//  1. Fish follows the actuators: solenoid open + pump off -> the fish reading (distance) must grow
+//     followMinCm() above its lowest value within followWindowSeconds() (alert 11); pump on + solenoid
+//     closed -> it must shrink the same (alert 13). Both on -> not judged (the pump bursts for seconds while
+//     the sump sits at its minimum). Catches a stuck fish sensor, a stuck solenoid/outlet, a dead pump.
+//  2. Sump ceiling: the solenoid is held closed (alert 10) when the sump reading is at or under
+//     sumpCeilingCm(). Catches a stuck fish sensor through the other sensor. A stuck SUMP sensor is bounded by
+//     the fish tank's own min/max, which is what limits every normal drain.
+//  3. Water budget for when both fail: one opening may have at most maxDrainSeconds() with the pump off
+//     (alert 12).
+// None of these limits is a constant: each is calculated from what Chinampa learns about its own tanks
+// (see "Learned limits" below); until it has learned enough it uses starting values taken from 15-23 Nov.
+// Alerts 11, 12 and 13 are a SYSTEM PAUSE: solenoid closed, pump off, kept in NVS across reboots, sent at
+// once so Annabelle can raise it on the Emergency Channel. A pause from 11/13 ends by itself once the fish
+// reading moves pauseReleaseCm() from where it stuck and both tanks have fresh, sensible data - unless it is
+// the PAUSE_AUTO_RELEASE_MAX-th pause in 24 h (a policy, not a measurement). A 12 never ends by itself.
+// ClearPause ends any pause.
+// Also: a negative level (Daffodils send -99 for "no reading") is 0 = no reading (alerts 7/8) - before, -99
+// counted as "fish tank too full" and opened the solenoid (2026-11-23 05:32); and sump records whose settings
+// make no sense (height 29, min 0, max 0.3, reading 39 - ~125 on 21-23 Nov) are thrown away.
+#define PAUSE_AUTO_RELEASE_MAX 3            // the 3rd pause within 24 h stays until ClearPause
+#define ALERT_SUMP_HIGH 10
+#define ALERT_PAUSE_FISH_NOT_DRAINING 11
+#define ALERT_PAUSE_SOLENOID_TOO_LONG 12
+#define ALERT_PAUSE_FISH_NOT_FILLING 13
+uint8_t pauseCode = 0;                      // 0 = running, else 11/12/13 (persisted)
+float pauseFish = 0;                        // the fish reading when the pause began
+uint32_t pauseTimesMs[PAUSE_AUTO_RELEASE_MAX] = {0};  // when the last pauses began, for the 24 h count
+uint16_t sumpRejectCount = 0;               // since boot
+
+// persisted so a power cycle does not quietly restart a system that stopped for a reason
+void savePause() {
+  Preferences p;
+  if (!p.begin("chinpause", false)) return;
+  p.putUChar("code", pauseCode);
+  p.putFloat("fish", pauseFish);
+  p.end();
+}
+
+void loadPauseSettings() {
+  Preferences p;
+  if (!p.begin("chinpause", true)) return;
+  pauseCode = p.getUChar("code", 0);
+  pauseFish = p.getFloat("fish", 0);
+  p.end();
+}
+
+const char *pauseReason(uint8_t code) {
+  switch (code) {
+    case ALERT_PAUSE_FISH_NOT_DRAINING: return "fish tank level did not drop with the solenoid open";
+    case ALERT_PAUSE_SOLENOID_TOO_LONG: return "solenoid open longer than the water budget";
+    case ALERT_PAUSE_FISH_NOT_FILLING: return "fish tank level did not rise with the pump on";
+  }
+  return "";
+}
+
+// The sump's settings and reading are only usable if they describe a real tank: a height, a maximum
+// above the minimum and below the height, and a reading (distance) no deeper than the tank.
+bool sumpRecordPlausible(float measured, float height, float minimumLevel, float maximumLevel) {
+  if (height <= 0) return false;
+  if (maximumLevel <= minimumLevel) return false;
+  if (maximumLevel >= height) return false;
+  if (measured > height + 2) return false;
+  return true;
+}
+
+void noteSumpReject(const char *source, float measured, float height, float minimumLevel, float maximumLevel) {
+  sumpRejectCount++;
+  // the first few, then every 20th, so the log shows where they come from without filling up
+  if (sumpRejectCount <= 5 || sumpRejectCount % 20 == 0) {
+    eventLog("sump record rejected (" + String(source) + ", #" + String(sumpRejectCount) + "): measured=" + String(measured) +
+             " height=" + String(height) + " min=" + String(minimumLevel) + " max=" + String(maximumLevel));
+  }
+}
 // LoRa receptions per source, logged every hour - shows whether the Sump's LoRa packets get
 // through now that the radio goes back to receive right after repeating a packet.
 uint16_t loraRxFish = 0, loraRxSump = 0, loraRxOther = 0;
@@ -166,6 +257,202 @@ bool internetAvailable;
 DataManager dataManager(Serial, LittleFS);
 
 DigitalStablesData fishTankDSD, sumpTroughDSD;
+
+RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord;
+
+// ---- Learned limits (2026-11-23) ----
+// The spill-protection limits are calculated from what Chinampa measures on its own tanks, only in normal
+// operation (no pause, fresh readings), and kept in NVS ("chinlearn"):
+//   fish noise       how far the fish reading jumps between readings while the solenoid and pump have been off 2 min
+//   sump noise       how far the sump reading moves from one minute to the next in normal operation
+//   follow gap       the longest a normal pump-off drain went without the fish reading moving followMinCm(),
+//                    per day, last 7 days
+//   sump low         the 1st percentile of the sump reading in normal operation (the pump kicks in at 11-14)
+//   spill point      the sump reading that stopped moving while the fish tank kept draining (the sump spilling)
+//   longest opening  the most pump-off minutes in one normal solenoid opening, per day, last 7 days
+// From them:
+//   followMinCm()         2 x fish noise (at least 1 cm)
+//   followWindowSeconds() 1.5 x the longest follow gap of the last 7 days, at least 5 min
+//   pauseReleaseCm()      followMinCm()
+//   sumpCeilingCm()       sump low - 3 x sump noise, at least spill point + 2 x sump noise, at least the Sump's
+//                         own height - maximum. Alert 10 goes to the Emergency Channel only once the hold has
+//                         lasted followWindowSeconds() (the solenoid is held closed at once)
+//   maxDrainSeconds()     1.5 x the longest normal opening of the last 7 days, at least 30 min
+// Until LEARN_MIN_DRAINS normal drains (fish side) / LEARN_MIN_SUMP_MINUTES minutes of sump readings have been
+// seen, the starting values (START_*, from 15-23 Nov in this greenhouse) are used instead. GetLearned shows it
+// all, ResetLearned starts again (e.g. after a new sensor or tank).
+#define LEARN_MIN_DRAINS 20
+#define LEARN_MIN_SUMP_MINUTES 1440
+#define START_FISH_NOISE_CM 1.0
+#define START_SUMP_NOISE_CM 1.0
+#define START_FOLLOW_GAP_MIN 8.0          // longest no-progress stretch in a normal drain 15-19 Nov: 7.8 min
+#define START_SUMP_CEILING_CM 10.0        // the sump spilled at 7-8 cm on 15, 20 and 22 Nov
+#define START_LONGEST_OPENING_MIN 50.0    // longest normal pump-off opening 15-19 Nov: 49 min
+struct LearnedLimits {
+  uint8_t version;
+  float fishNoise, sumpNoise, sumpLow, spill;
+  uint16_t drains;
+  uint32_t sumpMinutes;
+  uint32_t day[7];                         // day number (seconds / 86400) of each slot
+  float dayLongestMin[7];                  // longest normal pump-off opening that day
+  float dayFollowGapMin[7];                // longest normal drain stretch without the fish reading moving that day
+};
+LearnedLimits learned;
+bool learnedDirty = false;
+uint32_t relayActiveMs = 0;                // last time the solenoid or the pump was on
+uint32_t lastFollowProgressMs = 0;         // last time the fish reading followed a drain
+
+void resetLearned() {
+  memset(&learned, 0, sizeof(learned));
+  learned.version = 2;
+  learned.fishNoise = START_FISH_NOISE_CM;
+  learned.sumpNoise = START_SUMP_NOISE_CM;
+  learnedDirty = true;
+}
+
+void loadLearned() {
+  Preferences p;
+  bool ok = p.begin("chinlearn", true) && p.getBytesLength("v1") == sizeof(learned) && p.getBytes("v1", &learned, sizeof(learned)) == sizeof(learned);
+  p.end();
+  if (!ok || learned.version != 2) resetLearned();
+}
+
+void saveLearned() {
+  Preferences p;
+  if (!p.begin("chinlearn", false)) return;
+  p.putBytes("v1", &learned, sizeof(learned));
+  p.end();
+  learnedDirty = false;
+}
+
+bool fishLearned() { return learned.drains >= LEARN_MIN_DRAINS; }
+bool sumpLearned() { return learned.sumpMinutes >= LEARN_MIN_SUMP_MINUTES; }
+float fishNoiseCm() { return fishLearned() ? (learned.fishNoise < 0.5f ? 0.5f : learned.fishNoise) : START_FISH_NOISE_CM; }
+float sumpNoiseCm() { return sumpLearned() ? (learned.sumpNoise < 0.5f ? 0.5f : learned.sumpNoise) : START_SUMP_NOISE_CM; }
+float followMinCm() { float m = 2 * fishNoiseCm(); return m < 1 ? 1 : m; }
+float pauseReleaseCm() { return followMinCm(); }
+uint32_t todayNumber() { return (uint32_t)(timeManager.getCurrentTimeInSeconds(currentTimerRecord) / 86400L); }
+
+// the largest of a per-day value over the last 7 days (0 = none)
+float last7DaysMax(const float *perDay) {
+  uint32_t today = todayNumber();
+  float m = 0;
+  for (int i = 0; i < 7; i++) if (learned.day[i] != 0 && today - learned.day[i] < 7 && perDay[i] > m) m = perDay[i];
+  return m;
+}
+
+float longestFollowGapMin() {
+  float g = last7DaysMax(learned.dayFollowGapMin);
+  return (fishLearned() && g > 0) ? g : START_FOLLOW_GAP_MIN;
+}
+uint32_t followWindowSeconds() {
+  float w = 1.5f * longestFollowGapMin() * 60;
+  return w < 300 ? 300 : (uint32_t)w;
+}
+
+// today's slot in the 7-day tables
+int todaySlot() {
+  uint32_t today = todayNumber();
+  int slot = today % 7;
+  if (learned.day[slot] != today) { learned.day[slot] = today; learned.dayLongestMin[slot] = 0; learned.dayFollowGapMin[slot] = 0; }
+  return slot;
+}
+
+float longestOpeningMin() {
+  float longest = last7DaysMax(learned.dayLongestMin);
+  return (fishLearned() && longest > 0) ? longest : START_LONGEST_OPENING_MIN;
+}
+uint32_t maxDrainSeconds() {
+  float s = 1.5f * longestOpeningMin() * 60;
+  return s < 1800 ? 1800 : (uint32_t)s;
+}
+
+// the sump reading (distance) at or under which the solenoid may not feed the sump
+float sumpCeilingCm() {
+  float c = sumpLearned() ? learned.sumpLow - 3 * sumpNoiseCm() : START_SUMP_CEILING_CM;
+  if (learned.spill > 0 && c < learned.spill + 2 * sumpNoiseCm()) c = learned.spill + 2 * sumpNoiseCm();
+  float fromSettings = chinampaData.sumpTroughHeight - chinampaData.maximumSumpTroughLevel;
+  if (c < fromSettings) c = fromSettings;
+  return c < 3 ? 3 : c;
+}
+
+// a new fish tank reading (from its LoRa packet): noise, while nothing has run for 2 minutes
+void learnFishReading(float v) {
+  static float prev = 0;
+  static uint32_t prevMs = 0;
+  uint32_t nowMs = millis();
+  bool idle = !chinampaData.fishtankoutflowsolenoidrelaystatus && !chinampaData.pumprelaystatus && nowMs - relayActiveMs > 120000UL;
+  if (v > 0 && prev > 0 && idle && pauseCode == 0 && nowMs - prevMs < 120000UL) {
+    float d = fabs(v - prev);
+    if (d > 5) d = 5;                      // a wild jump is a fault, not noise
+    learned.fishNoise += 0.02f * (d - learned.fishNoise);
+    learnedDirty = true;
+  }
+  prev = v;
+  prevMs = nowMs;
+}
+
+// once a minute with a fresh sump reading: noise, the low percentile, the spill point
+void learnSumpMinute(float v, bool draining) {
+  static float prev = 0;
+  static float plateauMin = 0;
+  static uint32_t plateauStartMs = 0;
+  uint32_t nowMs = millis();
+  if (pauseCode != 0 || v <= 0) { prev = 0; plateauStartMs = 0; return; }
+  // only readings above the ceiling are "normal" (15-16 Nov the sump sat at 7-9 cm for a day)
+  if (v > sumpCeilingCm()) {
+    if (prev > 0) {
+      float d = fabs(v - prev);
+      if (d > 5) d = 5;
+      learned.sumpNoise += 0.02f * (d - learned.sumpNoise);
+    }
+    // the 1st percentile: the pump starts when the sump rises, so normal readings dip to 11-14 cm
+    if (learned.sumpMinutes == 0) learned.sumpLow = v;
+    else if (v < learned.sumpLow) learned.sumpLow -= 0.02f * 0.99f;
+    else learned.sumpLow += 0.02f * 0.01f;
+    learned.sumpMinutes++;
+  }
+  prev = v;
+  // spill point: draining, the fish tank still following, the sump low and no longer rising for 5 min
+  if (draining && nowMs - lastFollowProgressMs < 180000UL && sumpLearned() && v < learned.sumpLow - 2 * sumpNoiseCm()) {
+    if (plateauStartMs == 0 || v < plateauMin - 0.5f) { plateauMin = v; plateauStartMs = nowMs; }
+    else if (nowMs - plateauStartMs >= 300000UL && (learned.spill == 0 || plateauMin > learned.spill)) {
+      learned.spill = plateauMin;
+      eventLog("learned the sump spill point: " + String(plateauMin) + " cm");
+      saveLearned();
+    }
+  } else {
+    plateauStartMs = 0;
+  }
+  learnedDirty = true;
+}
+
+// a pump-off drain took `ms` to move the fish reading followMinCm()
+void learnFollowGap(uint32_t ms) {
+  if (pauseCode != 0) return;
+  int slot = todaySlot();
+  float m = ms / 60000.0f;
+  if (m > learned.dayFollowGapMin[slot]) { learned.dayFollowGapMin[slot] = m; learnedDirty = true; }
+}
+
+// a solenoid opening ended normally
+void learnOpening(uint32_t drainMs) {
+  if (drainMs < 60000UL || pauseCode != 0) return;
+  if (learned.drains < 65535) learned.drains++;
+  int slot = todaySlot();
+  float m = drainMs / 60000.0f;
+  if (m > learned.dayLongestMin[slot]) learned.dayLongestMin[slot] = m;
+  learnedDirty = true;
+}
+
+String learnedReport() {
+  return "fishNoise=" + String(fishNoiseCm(), 2) + " sumpNoise=" + String(sumpNoiseCm(), 2) + " followGap=" + String(longestFollowGapMin(), 1) +
+         "min sumpLow=" + String(learned.sumpLow, 1) + " spill=" + String(learned.spill, 1) + " longestOpening=" + String(longestOpeningMin(), 1) +
+         "min | drains=" + String(learned.drains) + "/" + String(LEARN_MIN_DRAINS) + (fishLearned() ? "" : " (fish: starting values)") +
+         " sumpMinutes=" + String(learned.sumpMinutes) + "/" + String(LEARN_MIN_SUMP_MINUTES) + (sumpLearned() ? "" : " (sump: starting values)") +
+         " | followMin=" + String(followMinCm(), 2) + "cm window=" + String(followWindowSeconds() / 60) + "min release=" + String(pauseReleaseCm(), 2) +
+         "cm sumpCeiling=" + String(sumpCeilingCm(), 1) + "cm maxDrain=" + String(maxDrainSeconds() / 60) + "min";
+}
 uint8_t currentFunctionValue = 10;
 
 ChinampaWifiManager wifiManager(Serial, LittleFS, timeManager, secretManager, chinampaData, chinampaConfigData);
@@ -179,12 +466,14 @@ TM1637Display display1(UI_CLK, UI1_DAT);
 TM1637Display display2(UI_CLK, UI2_DAT);
 CRGB leds[NUM_LEDS];
 long lastTimeUpdateMillis = 0;
-RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord;
+// (RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord: declared above the learned limits, which need the date)
 #define TIME_RECORD_REFRESH_SECONDS 3
 volatile bool clockTicked = false;
 #define UNIQUE_ID_SIZE 8
 unsigned long lastFlowReadTime = 0;
-const float FLOW_CALIBRATION_FACTOR = 63.0;
+// Flow meter pulses per litre. 2026-11-12: no longer a fixed 63 - it is chinampaData.fishtankoutQFactor,
+// kept in NVS ("ChinampaP"/"fishq") and set with the serial command SetFishQFactor#<pulses per litre>.
+// 63 read 7.29 L/min against a measured 10 L/min.
 float fishTankTotalOutflow = 0.0;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -345,12 +634,19 @@ void processLora(int packetSize) {
       chinampaData.secondsSinceLastFishTankData = 0;
       chinampaData.minimumFishTankLevel = fishTankDSD.troughlevelminimumcm;
       chinampaData.maximumFishTankLevel = fishTankDSD.troughlevelmaximumcm;
-      chinampaData.fishTankMeasuredHeight = fishTankDSD.measuredHeight;
+      // -99 = the Daffodil got no reading; 0 is Chinampa's "no reading" (alert 7)
+      chinampaData.fishTankMeasuredHeight = fishTankDSD.measuredHeight < 0 ? 0 : fishTankDSD.measuredHeight;
+      learnFishReading(chinampaData.fishTankMeasuredHeight);
       chinampaData.fishTankHeight = fishTankDSD.maximumScepticHeight;
 
       Serial.println("Data received from FishTank fishTankMeasuredHeight=" + String(chinampaData.fishTankMeasuredHeight));
       leds[3] = CRGB(0, 255, 0);
       FastLED.show();
+    } else if (strcmp(tempData.devicename, "SumpTrough") == 0 &&
+               !sumpRecordPlausible(tempData.measuredHeight, tempData.maximumScepticHeight,
+                                    tempData.troughlevelminimumcm, tempData.troughlevelmaximumcm)) {
+      noteSumpReject("LoRa", tempData.measuredHeight, tempData.maximumScepticHeight,
+                     tempData.troughlevelminimumcm, tempData.troughlevelmaximumcm);
     } else if (strcmp(tempData.devicename, "SumpTrough") == 0) {
       chinampaData.previousSumpTroughMeasuredHeight = sumpTroughDSD.measuredHeight;
       memcpy(&sumpTroughDSD, &tempData, sizeof(DigitalStablesData));
@@ -368,7 +664,7 @@ void processLora(int packetSize) {
       chinampaData.secondsSinceLastSumpTroughData = 0;
       chinampaData.minimumSumpTroughLevel = sumpTroughDSD.troughlevelminimumcm;
       chinampaData.maximumSumpTroughLevel = sumpTroughDSD.troughlevelmaximumcm;
-      chinampaData.sumpTroughMeasuredHeight = sumpTroughDSD.measuredHeight;
+      chinampaData.sumpTroughMeasuredHeight = sumpTroughDSD.measuredHeight < 0 ? 0 : sumpTroughDSD.measuredHeight;
       chinampaData.sumpTroughHeight = sumpTroughDSD.maximumScepticHeight;
       chinampaData.outdoortemperature = sumpTroughDSD.outdoortemperature;
       chinampaData.outdoorhumidity = sumpTroughDSD.outdoorhumidity;
@@ -886,13 +1182,33 @@ int processDisplayValue(double valueF, struct DisplayData *displayData) {
 
 void readSensorData() {
 
+  // The pull writes straight into chinampaData; keep the previous sump values so a record that makes
+  // no sense can be undone (see sumpRecordPlausible).
+  float prevSumpMeasured = chinampaData.sumpTroughMeasuredHeight, prevSumpHeight = chinampaData.sumpTroughHeight;
+  float prevSumpMin = chinampaData.minimumSumpTroughLevel, prevSumpMax = chinampaData.maximumSumpTroughLevel;
+  int prevSumpSeconds = chinampaData.secondsSinceLastSumpTroughData;
   bool gotData = wifiManager.pullSumpDataViaWifi();
+  bool sumpRejected = false;
+  if (gotData && !sumpRecordPlausible(chinampaData.sumpTroughMeasuredHeight, chinampaData.sumpTroughHeight,
+                                      chinampaData.minimumSumpTroughLevel, chinampaData.maximumSumpTroughLevel)) {
+    noteSumpReject("WiFi", chinampaData.sumpTroughMeasuredHeight, chinampaData.sumpTroughHeight,
+                   chinampaData.minimumSumpTroughLevel, chinampaData.maximumSumpTroughLevel);
+    chinampaData.sumpTroughMeasuredHeight = prevSumpMeasured;
+    chinampaData.sumpTroughHeight = prevSumpHeight;
+    chinampaData.minimumSumpTroughLevel = prevSumpMin;
+    chinampaData.maximumSumpTroughLevel = prevSumpMax;
+    chinampaData.secondsSinceLastSumpTroughData = prevSumpSeconds;
+    gotData = false;
+    sumpRejected = true;  // the Sump answered - not a pull failure
+  } else if (gotData && chinampaData.sumpTroughMeasuredHeight < 0) {
+    chinampaData.sumpTroughMeasuredHeight = 0;  // -99 = no reading -> alert 8
+  }
   if(gotData){
     leds[4] = CRGB(0, 255, 255);
     FastLED.show();
     if (sumpPullFailStreak >= SUMP_PULL_FAIL_LOG) eventLog("sump pull ok again after " + String(sumpPullFailStreak) + " failures");
     sumpPullFailStreak = 0;
-  } else if (WiFi.status() == WL_CONNECTED) {
+  } else if (!sumpRejected && WiFi.status() == WL_CONNECTED) {
     // WiFi is up but the Sump did not answer (HTTP error or bad JSON) - a Sump-side problem
     sumpPullFailStreak++;
     if (sumpPullFailStreak == SUMP_PULL_FAIL_LOG) eventLog("sump pull failing with WiFi connected (" + String(SUMP_PULL_FAIL_LOG) + " in a row)");
@@ -1095,22 +1411,32 @@ void readSensorData() {
   // with fresh sump data and a real reading (0 = no reading, handled by alert 8 below). The pump is left
   // as the branches above set it - running it moves sump water up into the fish tank.
   static bool sumpOverMaxLogged = false;
+  // 2026-11-23: the limit is sumpCeilingCm() (learned, see "Learned limits"), and once
+  // hit it holds until the sump is 2 x its learned noise below it again, so the solenoid doesn't chatter.
+  float sumpCeiling = sumpCeilingCm();
   if (chinampaData.secondsSinceLastSumpTroughData <= chinampaData.sumpTroughStaleDataSeconds &&
-      chinampaData.sumpTroughMeasuredHeight > 0 && chinampaData.maximumSumpTroughLevel > 0 &&
-      chinampaData.sumpTroughMeasuredHeight < (chinampaData.sumpTroughHeight - chinampaData.maximumSumpTroughLevel)) {
-    if (chinampaData.fishtankoutflowsolenoidrelaystatus || digitalRead(FISH_OUTPUT_SOLENOID_RELAY)) {
-      sendAMessage = true;
-    }
+      chinampaData.sumpTroughMeasuredHeight > 0 &&
+      chinampaData.sumpTroughMeasuredHeight < sumpCeiling + (sumpOverMaxLogged ? 2 * sumpNoiseCm() : 0.001f)) {
+    // the solenoid is held closed at once; the pump kicks in on short sump rises, so alert 10 is reported (and
+    // reaches the Emergency Channel) only once the hold has lasted a follow window
+    static uint32_t holdStartMs = 0;
+    if (!sumpOverMaxLogged) holdStartMs = millis();
+    bool holdReported = millis() - holdStartMs >= followWindowSeconds() * 1000UL;
+    static bool holdWasReported = false;
+    if (holdReported && !holdWasReported) sendAMessage = true;
+    holdWasReported = holdReported;
     digitalWrite(FISH_OUTPUT_SOLENOID_RELAY, LOW);
     chinampaData.fishtankoutflowsolenoidrelaystatus = false;
     leds[5] = CRGB(255, 0, 0);
     leds[7] = CRGB(255, 0, 255);
-    chinampaData.alertstatus = true;
-    chinampaData.alertcode = 10;
+    if (holdReported) {
+      chinampaData.alertstatus = true;
+      chinampaData.alertcode = ALERT_SUMP_HIGH;
+    }
     Serial.println("sump above maximum, fish solenoid closed, sumpTroughMeasuredHeight=" + String(chinampaData.sumpTroughMeasuredHeight));
     if (!sumpOverMaxLogged) {
-      eventLog("sump above maximum (measured=" + String(chinampaData.sumpTroughMeasuredHeight) + " height=" + String(chinampaData.sumpTroughHeight) +
-               " max=" + String(chinampaData.maximumSumpTroughLevel) + "), fish solenoid closed");
+      eventLog("sump above maximum (measured=" + String(chinampaData.sumpTroughMeasuredHeight) + " ceiling=" + String(sumpCeiling) +
+               " height=" + String(chinampaData.sumpTroughHeight) + " max=" + String(chinampaData.maximumSumpTroughLevel) + "), fish solenoid closed");
       sumpOverMaxLogged = true;
     }
     FastLED.show();
@@ -1189,6 +1515,145 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
 
 }
 
+  // ---- System pause: the fish tank must follow the actuators, and a drain opening has a time budget ----
+  // (2026-11-23, limits from "Learned limits"). Runs after every branch above has set the relays for this cycle.
+  {
+    static uint8_t mode = 0;                 // 0 none, 1 draining (solenoid open, pump off), 2 filling (pump on, solenoid closed)
+    static uint32_t modeLastSeenMs = 0, followStartMs = 0;
+    static float followRef = 0;              // drain: lowest reading since the window began; fill: highest
+    static bool opening = false;             // the solenoid is open (gaps under a minute don't end an opening)
+    static uint32_t solLastOpenMs = 0, drainMs = 0, lastTickMs = 0, releaseSinceMs = 0;
+    uint32_t nowMs = millis();
+    uint32_t dt = lastTickMs ? nowMs - lastTickMs : 0;
+    lastTickMs = nowMs;
+    float fish = chinampaData.fishTankMeasuredHeight;
+    bool fishFresh = fish > 0 && chinampaData.secondsSinceLastFishTankData <= chinampaData.fishTankStaleDataSeconds;
+    bool sumpFresh = chinampaData.sumpTroughMeasuredHeight > 0 && chinampaData.secondsSinceLastSumpTroughData <= chinampaData.sumpTroughStaleDataSeconds;
+
+    // A pause from 11/13 ends by itself when, for 2 minutes, the fish reading is away from where it stuck and both
+    // tanks have fresh data; after 11 the reading must also not say "too full" (with the solenoid and pump off the
+    // tank cannot have filled - on 21 Nov the stuck sensor hopped between 12.5 and 9.9, both "too full").
+    if (pauseCode == ALERT_PAUSE_FISH_NOT_DRAINING || pauseCode == ALERT_PAUSE_FISH_NOT_FILLING) {
+      bool ok = fishFresh && sumpFresh && fabs(fish - pauseFish) >= pauseReleaseCm() &&
+                (pauseCode != ALERT_PAUSE_FISH_NOT_DRAINING || fish >= chinampaData.fishTankHeight - chinampaData.maximumFishTankLevel);
+      if (!ok) {
+        releaseSinceMs = 0;
+      } else {
+        if (releaseSinceMs == 0) releaseSinceMs = nowMs;
+        uint8_t recent = 0;
+        for (int i = 0; i < PAUSE_AUTO_RELEASE_MAX; i++) if (pauseTimesMs[i] != 0 && nowMs - pauseTimesMs[i] < 86400000UL) recent++;
+        if (nowMs - releaseSinceMs >= 120000UL && recent < PAUSE_AUTO_RELEASE_MAX) {
+          eventLog("system pause " + String(pauseCode) + " ended: fish reading " + String(pauseFish) + " -> " + String(fish));
+          pauseCode = 0;
+          savePause();
+          sendAMessage = true;
+          mode = 0;
+          opening = false;
+          releaseSinceMs = 0;
+        }
+      }
+    }
+
+    if (pauseCode == 0) {
+      bool sol = chinampaData.fishtankoutflowsolenoidrelaystatus, pump = chinampaData.pumprelaystatus;
+
+      // water budget: time with the solenoid open and the pump off, per opening
+      if (sol) {
+        if (!opening || nowMs - solLastOpenMs > 60000UL) {
+          opening = true;
+          drainMs = 0;
+          dt = 0;
+        }
+        solLastOpenMs = nowMs;
+        if (!pump) drainMs += dt;
+      } else if (opening && nowMs - solLastOpenMs > 60000UL) {
+        opening = false;
+        learnOpening(drainMs);               // ended normally: its length teaches the water budget
+      }
+      if (sol || pump) relayActiveMs = nowMs;
+      static uint32_t lastSumpLearnMs = 0;
+      if (sumpFresh && nowMs - lastSumpLearnMs >= 60000UL) {
+        lastSumpLearnMs = nowMs;
+        learnSumpMinute(chinampaData.sumpTroughMeasuredHeight, sol && !pump);
+      }
+      static uint32_t lastLearnSaveMs = 0;
+      if (learnedDirty && nowMs - lastLearnSaveMs >= 600000UL) {
+        lastLearnSaveMs = nowMs;
+        saveLearned();
+      }
+
+      // follow check. The pump comes on for seconds at a time while the sump sits at its minimum, pushing the
+      // fish tank back up during a drain (19-20 Nov), so solenoid AND pump on ends the window - neither
+      // direction can be judged then.
+      uint8_t now = (sol && !pump) ? 1 : (pump && !sol) ? 2 : (sol && pump) ? 3 : 0;
+      if (now == 1 || now == 2) {
+        if (now != mode || nowMs - modeLastSeenMs > 60000UL) {
+          mode = now;
+          followStartMs = nowMs;
+          followRef = fish;
+        }
+        modeLastSeenMs = nowMs;
+      } else if (now == 3 || nowMs - modeLastSeenMs > 60000UL) {
+        mode = 0;
+      }
+
+      uint8_t trip = 0;
+      if (mode != 0 && now == mode) {
+        if (!fishFresh) {
+          followStartMs = nowMs;             // no reading to judge (stale/0 is handled by alerts 1/7)
+          followRef = fish;
+        } else {
+          if (followRef <= 0) followRef = fish;
+          // against the lowest (drain) / highest (fill) reading so far: the readings jump +-2-3 cm
+          if (mode == 1 && fish < followRef) followRef = fish;
+          if (mode == 2 && fish > followRef) followRef = fish;
+          float moved = (mode == 1) ? fish - followRef : followRef - fish;
+          if (moved >= followMinCm()) {
+            if (mode == 1) { learnFollowGap(nowMs - followStartMs); lastFollowProgressMs = nowMs; }
+            followStartMs = nowMs;           // following: a new window from here
+            followRef = fish;
+          } else if (nowMs - followStartMs >= followWindowSeconds() * 1000UL) {
+            trip = (mode == 1) ? ALERT_PAUSE_FISH_NOT_DRAINING : ALERT_PAUSE_FISH_NOT_FILLING;
+          }
+        }
+      }
+      if (!trip && opening && drainMs >= maxDrainSeconds() * 1000UL) trip = ALERT_PAUSE_SOLENOID_TOO_LONG;
+      if (trip) {
+        pauseCode = trip;
+        pauseFish = fish;
+        for (int i = PAUSE_AUTO_RELEASE_MAX - 1; i > 0; i--) pauseTimesMs[i] = pauseTimesMs[i - 1];
+        pauseTimesMs[0] = nowMs;
+        savePause();
+        sendAMessage = true;
+        mode = 0;
+        opening = false;
+        releaseSinceMs = 0;
+        eventLog("SYSTEM PAUSE " + String(trip) + ": " + String(pauseReason(trip)) + " (fish " + String(fish) + ", drain " +
+                 String(drainMs / 60000UL) + " min, sump " + String(chinampaData.sumpTroughMeasuredHeight) + ") - solenoid closed, pump off");
+      }
+    }
+
+    if (pauseCode != 0) {
+      digitalWrite(PUMP_RELAY_PIN, LOW);
+      digitalWrite(FISH_OUTPUT_SOLENOID_RELAY, LOW);
+      chinampaData.pumprelaystatus = false;
+      chinampaData.fishtankoutflowsolenoidrelaystatus = false;
+      chinampaData.alertstatus = true;
+      chinampaData.alertcode = pauseCode;
+      leds[3] = CRGB(255, 0, 255);
+      leds[5] = CRGB(255, 0, 0);
+      leds[6] = CRGB(255, 0, 0);
+      leds[7] = CRGB(255, 0, 255);
+      FastLED.show();
+      // repeat the paused record every 5 min, so a lost LoRa packet cannot hide the pause from Annabelle
+      static uint32_t lastPauseSendMs = 0;
+      if (nowMs - lastPauseSendMs > 300000UL) {
+        lastPauseSendMs = nowMs;
+        sendAMessage = true;
+      }
+    }
+  }
+
   //
   // read the fish tank outflow flow
   //
@@ -1207,7 +1672,8 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
   // Calculate flow rate in L/min
   // (pulses / calibration factor) = liters
   // (liters / seconds) * 60 = L/min
-  float litersFlowed = currentPulseCount / FLOW_CALIBRATION_FACTOR;
+  float pulsesPerLitre = chinampaData.fishtankoutQFactor > 0 ? chinampaData.fishtankoutQFactor : 63.0f;
+  float litersFlowed = currentPulseCount / pulsesPerLitre;
   chinampaData.fishtankoutflowflowRate = (litersFlowed / (timeElapsed / 1000.0)) * 60.0;
   Serial.println("line 596,litersFlowed=" + String(litersFlowed) + "  currentPulseCount=" + String(currentPulseCount) + " timeElapsed=" + String(timeElapsed));
 
@@ -1593,6 +2059,7 @@ void recordCoreDump() {
 void setup() {
   vitalSigns.captureBoot();  // reset reason only, no I/O
   Serial.begin(115200);
+  Serial.println("Chinampa firmware version " + String(firmwareVersion) + " built " FIRMWARE_BUILD_TIME);
   Wire.begin();
 
   //
@@ -1610,6 +2077,8 @@ void setup() {
   double fishq = 63;
   secretManager.getChinampaParameters(fishq);
   chinampaData.fishtankoutQFactor = fishq;
+  loadPauseSettings();  // a system pause survives a reboot (2026-11-23)
+  loadLearned();        // the learned spill-protection limits
   pinMode(FISH_TANK_OUTFLOW_FLOW_METER, INPUT_PULLUP);
   flowMeterPulseCount = 0;
   chinampaData.fishtankoutflowflowRate = 0.0;
@@ -2170,6 +2639,71 @@ void loop() {
       chinampaData.longitude = longitude;
 
       Serial.println(F("Ok-SetDeviceSensorConfig"));
+    } else if (command.startsWith("SetFishQFactor")) {
+      // SetFishQFactor#<pulses per litre> (2026-11-12): the fish tank outflow meter's calibration, kept
+      // across reboots. New value = current value x (Chinampa's reading / measured flow).
+      double q = generalFunctions.stringToDouble(generalFunctions.getValue(command, '#', 1));
+      if (q <= 0) {
+        Serial.println("Failure-SetFishQFactor-need a positive number of pulses per litre (now " + String(chinampaData.fishtankoutQFactor, 2) + ")");
+      } else {
+        secretManager.saveChinampaParameters(q);
+        chinampaData.fishtankoutQFactor = q;
+        Serial.println("fishtankoutQFactor=" + String(chinampaData.fishtankoutQFactor, 2));
+        Serial.println("Ok-SetFishQFactor");
+      }
+      Serial.flush();
+    } else if (command.startsWith("ClearPause")) {
+      // ends a system pause (alerts 11/12/13) once the fish tank sensor, solenoid and pump have been checked
+      if (pauseCode != 0) eventLog("system pause " + String(pauseCode) + " cleared by command (fish reading " + String(chinampaData.fishTankMeasuredHeight) + ")");
+      pauseCode = 0;
+      savePause();
+      Serial.println("Ok-ClearPause");
+      Serial.flush();
+    } else if (command.startsWith("TestPause")) {
+      // TestPause#<11|12|13>: a real pause (solenoid and pump off) to test the Emergency Channel end to end;
+      // end it with ClearPause. Annabelle should raise it on her page and the phone within a pulse or two.
+      int code = generalFunctions.getValue(command, '#', 1).toInt();
+      if (code < ALERT_PAUSE_FISH_NOT_DRAINING || code > ALERT_PAUSE_FISH_NOT_FILLING) {
+        Serial.println("Failure-TestPause-code 11, 12 or 13");
+      } else {
+        pauseCode = code;
+        pauseFish = chinampaData.fishTankMeasuredHeight;
+        savePause();
+        digitalWrite(PUMP_RELAY_PIN, LOW);
+        digitalWrite(FISH_OUTPUT_SOLENOID_RELAY, LOW);
+        chinampaData.pumprelaystatus = false;
+        chinampaData.fishtankoutflowsolenoidrelaystatus = false;
+        chinampaData.alertstatus = true;
+        chinampaData.alertcode = code;
+        eventLog("system pause " + String(code) + " started by TestPause");
+        sendMessage();
+        Serial.println("Ok-TestPause");
+      }
+      Serial.flush();
+    } else if (command.startsWith("GetFirmware")) {
+      Serial.println("Version " + String(firmwareVersion) + " " FIRMWARE_BUILD_TIME);
+      Serial.println(F("Ok-GetFirmware"));
+      Serial.flush();
+    } else if (command.startsWith("GetPause")) {
+      Serial.println("pause=" + String(pauseCode) + (pauseCode ? String(" (") + pauseReason(pauseCode) + ", fish was " + String(pauseFish) + ")" : String("")) +
+                     " sumpCeiling=" + String(sumpCeilingCm()));
+      Serial.println("Ok-GetPause");
+      Serial.flush();
+    } else if (command.startsWith("GetLearned")) {
+      Serial.println(learnedReport());
+      Serial.println("Ok-GetLearned");
+      Serial.flush();
+    } else if (command.startsWith("ResetLearned")) {
+      // after a new sensor, tank or pump: forget what was learned, back to the starting values
+      resetLearned();
+      saveLearned();
+      eventLog("learned limits reset");
+      Serial.println("Ok-ResetLearned");
+      Serial.flush();
+    } else if (command.startsWith("GetFishQFactor")) {
+      Serial.println("fishtankoutQFactor=" + String(chinampaData.fishtankoutQFactor, 2));
+      Serial.println("Ok-GetFishQFactor");
+      Serial.flush();
     } else if (command.startsWith("SetDeviceName")) {
       String devicename = generalFunctions.getValue(command, '#', 1);
       uint8_t devicenamelength = devicename.length() + 1;
