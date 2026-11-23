@@ -104,9 +104,14 @@ const uint32_t FIRMWARE_BUILD = VitalSignsTracker::buildStamp(__DATE__, __TIME__
 // release number ProjectWallLabelMaker cuts (GitHub release / tag), so add 1 with every flashed release; the build
 // time (and FIRMWARE_BUILD in the Vital Signs record Annabelle stores) tells two builds of one version apart.
 // 4 = 2026-11-13: core 2.0.17 baseline, confirmed stable in the greenhouse.
-// 5 = 2026-11-23: spill protection - system pause (alerts 11/12/13) and sump ceiling (10) with learned limits,
-//     -99 = no reading, odd sump records rejected, SetFishQFactor/GetFishQFactor, GetFirmware.
-const int firmwareVersion = 5;
+// 5 = 2026-11-23 08:21: spill protection - system pause (alerts 11/12/13, ClearPause/TestPause at the serial
+//     port) and sump ceiling (10), -99 = no reading, odd sump records rejected, SetFishQFactor/GetFishQFactor,
+//     GetFirmware. Its drain cap counted all circulation time: a false pause 12 at 11:26.
+// 6 = 2026-11-23 afternoon: over LoRa from Annabelle's page or Paula: ClearPause (DEVICE_COMMAND_CLEAR_PAUSE) and
+//     a test alert (DEVICE_COMMAND_TEST_ALERT: code 14 for 5 min, pump untouched; also TestAlert at the serial
+//     port); the drain cap (12) counts only over-full draining; learned limits; GetSerialNumber,
+//     GetProductDefinition and SetProductDefinition as Daffodil (PaulaDeployer's upgrade no longer ends in an error).
+const int firmwareVersion = 6;
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 #define VITAL_SIGNS_GAP_MS 1000                          // after the data packet, so Annabelle has read it
 #define VITAL_SIGNS_INTERVAL_MS (10UL * 60UL * 1000UL)
@@ -152,8 +157,8 @@ uint16_t sumpPullFailStreak = 0;
 //  2. Sump ceiling: the solenoid is held closed (alert 10) when the sump reading is at or under
 //     sumpCeilingCm(). Catches a stuck fish sensor through the other sensor. A stuck SUMP sensor is bounded by
 //     the fish tank's own min/max, which is what limits every normal drain.
-//  3. Water budget for when both fail: one opening may have at most maxDrainSeconds() with the pump off
-//     (alert 12).
+//  3. Water budget for when both fail: one opening may spend at most maxDrainSeconds() draining a fish tank
+//     that reads over-full (solenoid open, pump off, reading above the maximum) (alert 12).
 // None of these limits is a constant: each is calculated from what Chinampa learns about its own tanks
 // (see "Learned limits" below); until it has learned enough it uses starting values taken from 15-23 Nov.
 // Alerts 11, 12 and 13 are a SYSTEM PAUSE: solenoid closed, pump off, kept in NVS across reboots, sent at
@@ -173,6 +178,16 @@ uint8_t pauseCode = 0;                      // 0 = running, else 11/12/13 (persi
 float pauseFish = 0;                        // the fish reading when the pause began
 uint32_t pauseTimesMs[PAUSE_AUTO_RELEASE_MAX] = {0};  // when the last pauses began, for the 24 h count
 uint16_t sumpRejectCount = 0;               // since boot
+// Test alert (2026-11-23): alert code 14 for a few minutes, nothing else changes - TestAlert at the serial port,
+// or DEVICE_COMMAND_TEST_ALERT from Annabelle's page / Paula. Tests the Emergency Channel without stopping
+// the pump. 0 = none.
+uint32_t testAlertUntilMs = 0;
+void startTestAlert(uint8_t minutes, const char *who) {
+  if (minutes == 0) minutes = 5;
+  testAlertUntilMs = millis() + minutes * 60000UL;
+  if (testAlertUntilMs == 0) testAlertUntilMs = 1;
+  eventLog("test alert for " + String(minutes) + " min, asked by " + who);
+}
 
 // persisted so a power cycle does not quietly restart a system that stopped for a reason
 void savePause() {
@@ -269,7 +284,7 @@ RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord;
 //                    per day, last 7 days
 //   sump low         the 1st percentile of the sump reading in normal operation (the pump kicks in at 11-14)
 //   spill point      the sump reading that stopped moving while the fish tank kept draining (the sump spilling)
-//   longest opening  the most pump-off minutes in one normal solenoid opening, per day, last 7 days
+//   longest drain    the most minutes one normal opening spent draining an over-full fish tank, per day, 7 days
 // From them:
 //   followMinCm()         2 x fish noise (at least 1 cm)
 //   followWindowSeconds() 1.5 x the longest follow gap of the last 7 days, at least 5 min
@@ -277,7 +292,7 @@ RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord;
 //   sumpCeilingCm()       sump low - 3 x sump noise, at least spill point + 2 x sump noise, at least the Sump's
 //                         own height - maximum. Alert 10 goes to the Emergency Channel only once the hold has
 //                         lasted followWindowSeconds() (the solenoid is held closed at once)
-//   maxDrainSeconds()     1.5 x the longest normal opening of the last 7 days, at least 30 min
+//   maxDrainSeconds()     1.5 x the longest normal over-full drain of the last 7 days, at least 30 min
 // Until LEARN_MIN_DRAINS normal drains (fish side) / LEARN_MIN_SUMP_MINUTES minutes of sump readings have been
 // seen, the starting values (START_*, from 15-23 Nov in this greenhouse) are used instead. GetLearned shows it
 // all, ResetLearned starts again (e.g. after a new sensor or tank).
@@ -287,14 +302,14 @@ RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord;
 #define START_SUMP_NOISE_CM 1.0
 #define START_FOLLOW_GAP_MIN 8.0          // longest no-progress stretch in a normal drain 15-19 Nov: 7.8 min
 #define START_SUMP_CEILING_CM 10.0        // the sump spilled at 7-8 cm on 15, 20 and 22 Nov
-#define START_LONGEST_OPENING_MIN 50.0    // longest normal pump-off opening 15-19 Nov: 49 min
+#define START_LONGEST_OPENING_MIN 10.0    // an over-full fish tank drains back to its maximum in minutes
 struct LearnedLimits {
   uint8_t version;
   float fishNoise, sumpNoise, sumpLow, spill;
   uint16_t drains;
   uint32_t sumpMinutes;
   uint32_t day[7];                         // day number (seconds / 86400) of each slot
-  float dayLongestMin[7];                  // longest normal pump-off opening that day
+  float dayLongestMin[7];                  // longest normal over-full drain (minutes) in one opening that day
   float dayFollowGapMin[7];                // longest normal drain stretch without the fish reading moving that day
 };
 LearnedLimits learned;
@@ -304,7 +319,7 @@ uint32_t lastFollowProgressMs = 0;         // last time the fish reading followe
 
 void resetLearned() {
   memset(&learned, 0, sizeof(learned));
-  learned.version = 2;
+  learned.version = 3;
   learned.fishNoise = START_FISH_NOISE_CM;
   learned.sumpNoise = START_SUMP_NOISE_CM;
   learnedDirty = true;
@@ -314,7 +329,7 @@ void loadLearned() {
   Preferences p;
   bool ok = p.begin("chinlearn", true) && p.getBytesLength("v1") == sizeof(learned) && p.getBytes("v1", &learned, sizeof(learned)) == sizeof(learned);
   p.end();
-  if (!ok || learned.version != 2) resetLearned();
+  if (!ok || learned.version != 3) resetLearned();
 }
 
 void saveLearned() {
@@ -693,6 +708,7 @@ void processLora(int packetSize) {
     DeviceCommandRecord c;
     LoRa.readBytes((uint8_t *)&c, sizeof(c));
     if (isBroadcastPing(c.serialnumberarray, c.command)) handlePing(c, LoRa.packetRssi(), LoRa.packetSnr());
+    else acceptDeviceCommand(c);
   }
 }
 
@@ -960,6 +976,56 @@ void sendLinkHealth() {
   linkHealthSeal(r);
   bool sent = sendLoraRecord((const uint8_t *)&r, sizeof(r));
   Serial.printf("LinkHealth #%u %s\n", r.seq, sent ? "sent" : "not sent (channel busy)");
+}
+
+// A command for this Chinampa from Annabelle's page or Paula (2026-11-23): checked as Daffodil does
+// (Daffodil.ino acceptDeviceCommand) - checksum, this unit's serial, the code for senderTime, the clock within
+// 15 min, and a senderTime later than the last one accepted from that sender (kept in NVS, no replays).
+// DEVICE_COMMAND_CLEAR_PAUSE = ClearPause over LoRa. The sender sees it worked in the next record (no pause code).
+bool acceptDeviceCommand(const DeviceCommandRecord &c) {
+  if (deviceCommandChecksum(c) != c.checksum) return false;
+  if (memcmp(c.serialnumberarray, chinampaData.serialnumberarray, 8) != 0) return false;  // another unit's
+  if (c.senderTime == 0 || secretManager.generateCodeAt(c.senderTime) != c.totpcode) {
+    Serial.println("command: code does not match senderTime");
+    return false;
+  }
+  long now = timeManager.getTimeForCodeGeneration(currentTimerRecord);
+  if (labs((long)c.senderTime - now) > DEVICE_COMMAND_MAX_CLOCK_DIFF_SEC) {
+    Serial.printf("command: sender clock %ld s off\n", (long)c.senderTime - now);
+    return false;
+  }
+  char key[12];
+  snprintf(key, sizeof(key), "lastCmd%u", c.sender);
+  Preferences prefs;
+  prefs.begin("chincmd", false);
+  uint32_t last = prefs.getUInt(key, 0);
+  if (c.senderTime <= last) {
+    prefs.end();
+    // a resend of a command already done is normal (the sender resends until it sees the result)
+    if ((c.command == DEVICE_COMMAND_CLEAR_PAUSE && pauseCode == 0) || (c.command == DEVICE_COMMAND_TEST_ALERT && testAlertUntilMs)) sendMessage();
+    return false;
+  }
+  prefs.putUInt(key, c.senderTime);
+  prefs.end();
+  if (c.command == DEVICE_COMMAND_TEST_ALERT) {
+    startTestAlert(c.minutes, c.sender == DEVICE_COMMAND_SENDER_ANNABELLE ? "Annabelle" : c.sender == DEVICE_COMMAND_SENDER_PAULA ? "Paula" : "LoRa");
+    if (pauseCode == 0) {
+      chinampaData.alertstatus = true;
+      chinampaData.alertcode = CHINAMPA_ALERT_TEST;
+    }
+    sendMessage();                           // the sender sees code 14 at once
+    return true;
+  }
+  if (c.command == DEVICE_COMMAND_CLEAR_PAUSE) {
+    const char *who = c.sender == DEVICE_COMMAND_SENDER_ANNABELLE ? "Annabelle" : c.sender == DEVICE_COMMAND_SENDER_PAULA ? "Paula" : "LoRa";
+    if (pauseCode != 0) eventLog("system pause " + String(pauseCode) + " cleared by " + who + " over LoRa (fish reading " + String(chinampaData.fishTankMeasuredHeight) + ")");
+    pauseCode = 0;
+    savePause();
+    chinampaData.alertcode = 99;
+    sendMessage();                           // the sender sees the result at once
+    return true;
+  }
+  return false;
 }
 
 // Paula's (or Annabelle's) signal-survey ping - answered as Daffodil does (Daffodil.ino handlePing):
@@ -1557,7 +1623,11 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
     if (pauseCode == 0) {
       bool sol = chinampaData.fishtankoutflowsolenoidrelaystatus, pump = chinampaData.pumprelaystatus;
 
-      // water budget: time with the solenoid open and the pump off, per opening
+      // water budget: time spent draining a fish tank that reads OVER-FULL (solenoid open, pump off, reading above
+      // the maximum), per opening. Not all pump-off time: in normal circulation the solenoid stays open as long as
+      // the fish tank is in its band - 90 min and more (23 Nov 09:55-11:26 tripped a cap that counted it all).
+      // An over-full tank drains back to its maximum in minutes; a sensor stuck at "too full" never does.
+      bool overfull = fishFresh && fish < chinampaData.fishTankHeight - chinampaData.maximumFishTankLevel;
       if (sol) {
         if (!opening || nowMs - solLastOpenMs > 60000UL) {
           opening = true;
@@ -1565,7 +1635,7 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
           dt = 0;
         }
         solLastOpenMs = nowMs;
-        if (!pump) drainMs += dt;
+        if (!pump && overfull) drainMs += dt;
       } else if (opening && nowMs - solLastOpenMs > 60000UL) {
         opening = false;
         learnOpening(drainMs);               // ended normally: its length teaches the water budget
@@ -1651,6 +1721,20 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
         lastPauseSendMs = nowMs;
         sendAMessage = true;
       }
+    }
+  }
+
+  // ---- Test alert (code 14): only the reported code, the pump and solenoid are untouched ----
+  if (testAlertUntilMs != 0) {
+    if ((int32_t)(millis() - testAlertUntilMs) >= 0) {
+      testAlertUntilMs = 0;
+      eventLog("test alert over");
+      sendAMessage = true;                   // Annabelle sees it end ("OK again")
+    } else if (pauseCode == 0) {
+      chinampaData.alertstatus = true;
+      chinampaData.alertcode = CHINAMPA_ALERT_TEST;
+      static uint32_t lastTestSendMs = 0;
+      if (millis() - lastTestSendMs > 60000UL) { lastTestSendMs = millis(); sendAMessage = true; }
     }
   }
 
@@ -2659,6 +2743,12 @@ void loop() {
       savePause();
       Serial.println("Ok-ClearPause");
       Serial.flush();
+    } else if (command.startsWith("TestAlert")) {
+      // TestAlert or TestAlert#<minutes>: alert code 14 for that long (default 5 min), pump and solenoid untouched
+      int minutes = generalFunctions.getValue(command, '#', 1).toInt();
+      startTestAlert(minutes > 0 && minutes < 60 ? minutes : 5, "serial");
+      Serial.println("Ok-TestAlert");
+      Serial.flush();
     } else if (command.startsWith("TestPause")) {
       // TestPause#<11|12|13>: a real pause (solenoid and pump off) to test the Emergency Channel end to end;
       // end it with ClearPause. Annabelle should raise it on her page and the phone within a pulse or two.
@@ -2680,6 +2770,45 @@ void loop() {
         Serial.println("Ok-TestPause");
       }
       Serial.flush();
+    } else if (command.startsWith("GetSerialNumber")) {
+      // 12-hex efuse MAC, as Daffodil (PaulaDeployer's Inspect / deploy packages)
+      char sn[13];
+      snprintf(sn, sizeof(sn), "%012llx", ESP.getEfuseMac());
+      Serial.println(sn);
+      Serial.flush();
+    } else if (command.startsWith("SetProductDefinition")) {
+      // SetProductDefinition#<name>#<powerSource>#<battery>#<pcbs>#<firmware> - as Daffodil (2026-11-23). PaulaDeployer
+      // sends it at the end of a firmware upgrade; without it the upgrade ended with "could not GetProductDefinition".
+      String pdName = generalFunctions.getValue(command, '#', 1);
+      String pdPowerSource = generalFunctions.getValue(command, '#', 2);
+      String pdBattery = generalFunctions.getValue(command, '#', 3);
+      String pdPcbs = generalFunctions.getValue(command, '#', 4);
+      String pdFirmware = generalFunctions.getValue(command, '#', 5);
+      secretManager.saveProductDefinition(pdName, pdPowerSource, pdBattery, pdPcbs, pdFirmware, FIRMWARE_BUILD);
+      Serial.println("Ok-SetProductDefinition");
+      Serial.flush();
+      delay(delayTime);
+    } else if (command.startsWith("GetProductDefinition")) {
+      // the same reply as Daffodil's, field for field, so PaulaDeployer reads it the same way
+      String pdName, pdPowerSource, pdBattery, pdPcbs, pdFirmware;
+      secretManager.getProductDefinition(pdName, pdPowerSource, pdBattery, pdPcbs, pdFirmware);
+      unsigned long commissionDate = secretManager.getCommissionDate();
+      if (commissionDate < 1704067200UL) {     // before 2024: the RTC's reset default, not a real date
+        commissionDate = timeManager.getCurrentTimeInSeconds(currentTimerRecord);
+        secretManager.setCommissionDate(commissionDate);
+      }
+      String pdStationMode = secretManager.getStationMode() ? "Station" : "AccessPoint";
+      unsigned long pdCurrentTime = timeManager.getCurrentTimeInSeconds(currentTimerRecord);
+      char pdSerialNumberBuf[13];
+      snprintf(pdSerialNumberBuf, sizeof(pdSerialNumberBuf), "%012llx", ESP.getEfuseMac());
+      Serial.println("Ok-GetProductDefinition#" + pdName + "#" + pdPowerSource + "#" + pdBattery + "#" + pdPcbs + "#" + pdFirmware + "#" +
+                     String(commissionDate) + "#" + secretManager.getSSID() + "#" + secretManager.getWifiPassword() + "#" +
+                     secretManager.getSoftAPSSID() + "#" + secretManager.getSoftAPPASS() + "#" + secretManager.getHostName() + "#" +
+                     pdStationMode + "#" + String(pdCurrentTime) + "#" + String(chinampaData.devicename) + "#" +
+                     String(chinampaData.deviceshortname) + "#" + String(pdSerialNumberBuf) + "#" +
+                     String(secretManager.getProductDefinitionBuild()) + "#" + String(FIRMWARE_BUILD));
+      Serial.flush();
+      delay(delayTime);
     } else if (command.startsWith("GetFirmware")) {
       Serial.println("Version " + String(firmwareVersion) + " " FIRMWARE_BUILD_TIME);
       Serial.println(F("Ok-GetFirmware"));
