@@ -2510,7 +2510,20 @@ void loop() {
 
 
   FastLED.show();
-  if (currentTimerRecord.second == 0 || currentTimerRecord.second == 30) {
+  // 7-segment rotation (2026-11-29, was: by clock second - fish/flow/temperature 10 s each, alert only
+  // :55-:00 since :25 was taken by an empty branch): fish 4 s, flow 4 s, temperature 4 s, then the alert
+  // 7 s, skipped while there is none. Timed by millis(), each screen drawn once when it comes up.
+  static uint8_t displayScreen = 3;           // 0 fish, 1 flow, 2 temperature, 3 alert
+  static uint32_t displayScreenMs = 0;
+  bool drawScreen = false;
+  if (displayScreenMs == 0 || millis() - displayScreenMs >= (displayScreen == 3 ? 7000UL : 4000UL)) {
+    displayScreen = (displayScreen + 1) % 4;
+    if (displayScreen == 3 && !chinampaData.alertstatus) displayScreen = 0;
+    displayScreenMs = millis();
+    if (displayScreenMs == 0) displayScreenMs = 1;
+    drawScreen = true;
+  }
+  if (drawScreen && displayScreen == 0) {
     // leds[5] = CRGB(0, 255, 0);
 
     FastLED.show();
@@ -2569,12 +2582,7 @@ void loop() {
       display2.setSegments(high, 4, 0);
     }
 
-  } else if (currentTimerRecord.second == 5 || currentTimerRecord.second == 25 || currentTimerRecord.second == 45) {
-    // 2026-11-10: the data packet no longer goes out on these exact seconds - a loop busy through
-    // the whole second (WiFi pull, serial read, VitalSigns back-off) skipped it without a trace.
-    // See the send timer after this display chain. This branch stays so the display cycle (and
-    // the alert at :25 not showing) is unchanged.
-  } else if (currentTimerRecord.second == 10 || currentTimerRecord.second == 40) {
+  } else if (drawScreen && displayScreen == 1) {
     // leds[4] = CRGB(0, 255, 0);
     FastLED.show();
     const uint8_t fflo[] = {
@@ -2591,7 +2599,7 @@ void loop() {
     int ftfr = (int)(chinampaData.fishtankoutflowflowRate * 100);
     display2.showNumberDecEx(ftfr, (0x80 >> 1), false);
 
-  } else if (currentTimerRecord.second == 20 || currentTimerRecord.second == 50) {
+  } else if (drawScreen && displayScreen == 2) {
 
 
     const uint8_t t2[] = {
@@ -2613,7 +2621,7 @@ void loop() {
       display2.showNumberDec(value1, false);
     }
     delay(100);
-  } else if (chinampaData.alertstatus && (currentTimerRecord.second == 25 || currentTimerRecord.second == 55)) {
+  } else if (drawScreen && displayScreen == 3) {
 
     const uint8_t alrt[] = {
       TSEG_A | TSEG_B | TSEG_C | TSEG_D | TSEG_E | TSEG_G,  // a
