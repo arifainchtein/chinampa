@@ -171,6 +171,10 @@ uint16_t sumpPullFailStreak = 0;
 // make no sense (height 29, min 0, max 0.3, reading 39 - ~125 on 21-23 Nov) are thrown away.
 #define PAUSE_AUTO_RELEASE_MAX 3            // the 3rd pause within 24 h stays until ClearPause
 #define ALERT_SUMP_HIGH 10
+// 2026-11-29: the same hold before it has lasted followWindowSeconds(). Before, the hold showed no code at all
+// (99) until then, and sump jitter kept restarting the window, so a closed solenoid looked like "no alert".
+// Not an Emergency Channel code (DeviceEmergencyCodes only lists 10-14), so short pump-driven holds stay quiet.
+#define ALERT_SUMP_HIGH_HOLDING 15
 #define ALERT_PAUSE_FISH_NOT_DRAINING 11
 #define ALERT_PAUSE_SOLENOID_TOO_LONG 12
 #define ALERT_PAUSE_FISH_NOT_FILLING 13
@@ -1495,10 +1499,8 @@ void readSensorData() {
     chinampaData.fishtankoutflowsolenoidrelaystatus = false;
     leds[5] = CRGB(255, 0, 0);
     leds[7] = CRGB(255, 0, 255);
-    if (holdReported) {
-      chinampaData.alertstatus = true;
-      chinampaData.alertcode = ALERT_SUMP_HIGH;
-    }
+    chinampaData.alertstatus = true;
+    chinampaData.alertcode = holdReported ? ALERT_SUMP_HIGH : ALERT_SUMP_HIGH_HOLDING;
     Serial.println("sump above maximum, fish solenoid closed, sumpTroughMeasuredHeight=" + String(chinampaData.sumpTroughMeasuredHeight));
     if (!sumpOverMaxLogged) {
       eventLog("sump above maximum (measured=" + String(chinampaData.sumpTroughMeasuredHeight) + " ceiling=" + String(sumpCeiling) +
