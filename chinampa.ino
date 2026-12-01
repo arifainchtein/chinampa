@@ -114,7 +114,11 @@ const uint32_t FIRMWARE_BUILD = VitalSignsTracker::buildStamp(__DATE__, __TIME__
 //     GetProductDefinition and SetProductDefinition as Daffodil (PaulaDeployer's upgrade no longer ends in an error).
 // 7 = 2026-12-01: a web page on the Sump's WiFi (http://<Chinampa's IP>/, Daffodil-style: settings, power,
 //     diagnostics, sensor pills) with a Clear pause button - a stuck pause no longer needs Paula or the serial port.
-const int firmwareVersion = 7;
+// 8 = 2026-12-01: the page shows the 8 status LEDs as the board does, each with what its colour means; restartWifi()
+//     no longer writes leds[9]-[13] (past the end of the 8-LED array).
+//     2026-12-02: fish sensor plausibility (alerts 16/17, see "Fish sensor plausibility") - a fish reading that
+//     says the tank got fuller while the pump was off is not believed (condensation on the ultrasonic sensor).
+const int firmwareVersion = 8;
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 #define VITAL_SIGNS_GAP_MS 1000                          // after the data packet, so Annabelle has read it
 #define VITAL_SIGNS_INTERVAL_MS (10UL * 60UL * 1000UL)
@@ -310,6 +314,9 @@ RTCInfoRecord currentTimerRecord, lastReceptionRTCInfoRecord;
 #define START_FOLLOW_GAP_MIN 8.0          // longest no-progress stretch in a normal drain 15-19 Nov: 7.8 min
 #define START_SUMP_CEILING_CM 10.0        // the sump spilled at 7-8 cm on 15, 20 and 22 Nov
 #define START_LONGEST_OPENING_MIN 10.0    // an over-full fish tank drains back to its maximum in minutes
+// how far the fish reading jumps "fuller" between readings with the pump off (p99.5 on 13 Nov - 2 Dec: 3.85 cm)
+#define START_FISH_STEP_CM 4.0
+float fishStepCm = START_FISH_STEP_CM;     // learned: see "Fish sensor plausibility"
 struct LearnedLimits {
   uint8_t version;
   float fishNoise, sumpNoise, sumpLow, spill;
@@ -329,20 +336,25 @@ void resetLearned() {
   learned.version = 3;
   learned.fishNoise = START_FISH_NOISE_CM;
   learned.sumpNoise = START_SUMP_NOISE_CM;
+  fishStepCm = START_FISH_STEP_CM;
   learnedDirty = true;
 }
 
 void loadLearned() {
   Preferences p;
   bool ok = p.begin("chinlearn", true) && p.getBytesLength("v1") == sizeof(learned) && p.getBytes("v1", &learned, sizeof(learned)) == sizeof(learned);
+  // the fish step (2026-12-02) has its own key, so adding it did not reset what v5-v7 had learned
+  float fj = p.begin("chinlearn", true) ? p.getFloat("fj", 0) : 0;
   p.end();
   if (!ok || learned.version != 3) resetLearned();
+  if (fj > 0) fishStepCm = fj;
 }
 
 void saveLearned() {
   Preferences p;
   if (!p.begin("chinlearn", false)) return;
   p.putBytes("v1", &learned, sizeof(learned));
+  p.putFloat("fj", fishStepCm);
   p.end();
   learnedDirty = false;
 }
@@ -467,13 +479,168 @@ void learnOpening(uint32_t drainMs) {
   learnedDirty = true;
 }
 
+// ---- Fish sensor plausibility (2026-12-02) ----
+// Condensation on FISHTANK's ultrasonic sensor makes it read a fixed short distance ("too full", 9.6-13 cm)
+// for minutes to a whole night: 20, 21, 22, 23, 27-28, 28, 29 Nov, 1 Dec and 2 Dec, mostly at night and
+// in the morning, humidity 75-100 %. Chinampa believed it and drained a fish tank that was not over-full into
+// the sump (2 Dec 07:51: 19.8 -> 11.0 in 98 s, the sump went 16 -> 5.7, past its maximum, before the
+// ceiling hold closed the solenoid). But with the pump off the fish tank can only lose water, so a reading
+// that says it got fuller is the sensor, not the water. Only readings that say "over-full" are judged - that is
+// the reading that drains the fish tank; a stuck reading inside the band is caught by the follow check (11/13),
+// and a tank filled by hand (22 Nov 08:00, 23 Nov 05:43: 33 -> 16-21 cm, pump off) must not stop the system.
+// An over-full reading at least followMinCm() fuller than the trusted readings (the median of the last
+// FISH_TRUST_N) that
+//   A  is more than fishJumpLimitCm() fuller than them - pump on or off: 13 Nov - 2 Dec the pump-on jumps that
+//      big into "over-full" landed on the stuck sensor's own 12.5/12.9 cm (22 Nov 15:22, the spill), or
+//   B  comes from trusted readings that were not over-full, with the pump off for 2 min
+// is not believed. While the pump runs, a reading that is neither is believed - unless one already was not:
+// then it gets no verdict until the pump has been off 2 min (the pump is kept off for that). The first ones are only ignored: control keeps the last trusted reading (one-off spikes
+// happen ~4 times a day). Once FISH_FAULT_READINGS of them in a row have lasted FISH_FAULT_SECONDS the sensor is
+// faulty: solenoid closed, pump off, alert 17, and 16 (Emergency Channel) once it has lasted followWindowSeconds()
+// - the same two steps as the sump hold (15 -> 10). The first believable reading ends it; ClearPause (serial,
+// LoRa, web page) ends it and trusts the next reading whatever it is - e.g. after filling the tank by hand.
+// Tested against 13 Nov - 2 Dec (the same rules in the Cerebellum's FishSensorPlausibility, replayed): all 24 stuck
+// spells caught, the two hand refills not; the shortest faults (3-18 min) also sat at 12.4-13.7 cm.
+// fishJumpLimitCm() = 2 x fishStepCm (the learned p99.5 of pump-off "fuller" steps between believed readings),
+// at least 2 x followMinCm().
+#define ALERT_FISH_SENSOR_FAULT 16
+#define ALERT_FISH_SENSOR_SUSPECT 17
+#define FISH_TRUST_N 5
+#define FISH_TRUST_MAX_AGE_MS 600000UL     // trusted readings older than this are no reference (unless suspect)
+#define FISH_PUMP_QUIET_MS 120000UL        // the pump must have been off this long to judge
+#define FISH_FAULT_READINGS 3
+#define FISH_FAULT_SECONDS 120
+float fishTrusted[FISH_TRUST_N];
+uint32_t fishTrustedMs[FISH_TRUST_N];
+uint8_t fishTrustedCount = 0;              // how many slots are filled (newest last)
+uint32_t fishSuspectSinceMs = 0;           // 0 = the last reading was believed
+uint16_t fishSuspectReadings = 0;
+float fishSuspectReading = 0;
+String fishSuspectWhy = "";
+bool fishFault = false;
+uint32_t fishFaultSinceMs = 0;
+uint32_t lastPumpOnMs = 0;
+uint16_t fishSuspectEvents = 0, fishFaultEvents = 0;  // since boot
+
+float fishJumpLimitCm() {
+  float l = 2 * fishStepCm;
+  float m = 2 * followMinCm();
+  return l < m ? m : l;
+}
+
+// the median of the trusted readings, or 0 when there are too few (fresh enough) to judge against
+float fishTrustedBaseline() {
+  float v[FISH_TRUST_N];
+  uint8_t n = 0;
+  uint32_t nowMs = millis();
+  for (uint8_t i = 0; i < fishTrustedCount; i++)
+    if (fishSuspectSinceMs != 0 || nowMs - fishTrustedMs[i] <= FISH_TRUST_MAX_AGE_MS) v[n++] = fishTrusted[i];
+  if (n < 3) return 0;
+  for (uint8_t i = 1; i < n; i++)
+    for (uint8_t j = i; j > 0 && v[j - 1] > v[j]; j--) { float t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+  return (n % 2) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+void addFishTrusted(float v) {
+  if (fishTrustedCount == FISH_TRUST_N) {
+    memmove(fishTrusted, fishTrusted + 1, sizeof(float) * (FISH_TRUST_N - 1));
+    memmove(fishTrustedMs, fishTrustedMs + 1, sizeof(uint32_t) * (FISH_TRUST_N - 1));
+    fishTrustedCount--;
+  }
+  fishTrusted[fishTrustedCount] = v;
+  fishTrustedMs[fishTrustedCount] = millis();
+  fishTrustedCount++;
+}
+
+// v > 0 (a real reading). 1 = believable, 0 = not (sets why), -1 = no verdict (the pump ran in the last 2 min).
+// Learns the pump-off step from believed readings.
+#define FISH_VERDICT_OK 1
+#define FISH_VERDICT_NOT_BELIEVED 0
+#define FISH_VERDICT_NONE -1
+int fishReadingVerdict(float v, String &why) {
+  float base = fishTrustedBaseline();
+  if (base <= 0) return FISH_VERDICT_OK;   // nothing to judge against
+  bool pumpQuiet = !chinampaData.pumprelaystatus && millis() - lastPumpOnMs >= FISH_PUMP_QUIET_MS;
+  float step = base - v;                   // > 0: looks fuller
+  float over = chinampaData.fishTankHeight - chinampaData.maximumFishTankLevel;
+  bool overFull = over <= 0 || v < over;   // settings unknown: judge every reading
+  if (overFull && step >= followMinCm()) {
+    if (step > fishJumpLimitCm()) {
+      why = String(step, 1) + " cm fuller than " + String(base, 1) + " in one reading" + (pumpQuiet ? " with the pump off" : "") +
+            " (limit " + String(fishJumpLimitCm(), 1) + ")";
+      return FISH_VERDICT_NOT_BELIEVED;
+    }
+    if (pumpQuiet && over > 0 && base >= over) {
+      why = "over-full (" + String(v, 1) + " < " + String(over, 1) + ") from " + String(base, 1) + " with the pump off";
+      return FISH_VERDICT_NOT_BELIEVED;
+    }
+  }
+  if (!pumpQuiet) return fishSuspectSinceMs != 0 ? FISH_VERDICT_NONE : FISH_VERDICT_OK;  // the pump may really have filled it
+  if (fishSuspectSinceMs == 0 && pauseCode == 0) {
+    // the p99.5 of the step, a slow stochastic quantile (0.05 cm per reading)
+    fishStepCm += 0.05f * (0.995f - (step <= fishStepCm ? 1.0f : 0.0f));
+    if (fishStepCm < 0.5f) fishStepCm = 0.5f;
+    learnedDirty = true;
+  }
+  return FISH_VERDICT_OK;
+}
+
+// a new FISHTANK reading (-99 already turned into 0): what chinampaData.fishTankMeasuredHeight becomes
+float acceptFishReading(float v) {
+  String why;
+  int verdict = v <= 0 ? FISH_VERDICT_OK : fishReadingVerdict(v, why);
+  if (verdict == FISH_VERDICT_NONE) return fishFault ? v : chinampaData.fishTankMeasuredHeight;  // wait for the pump to be off
+  if (verdict == FISH_VERDICT_OK) {
+    if (fishSuspectSinceMs != 0) {
+      eventLog(String(fishFault ? "fish sensor fault ended" : "fish reading believable again") + ": " + String(v, 1) + " cm after " +
+               String(fishSuspectReadings) + " readings like " + String(fishSuspectReading, 1) + " in " +
+               String((millis() - fishSuspectSinceMs) / 1000UL) + " s");
+    }
+    fishSuspectSinceMs = 0;
+    fishSuspectReadings = 0;
+    fishFault = false;
+    if (v > 0) addFishTrusted(v);
+    return v;
+  }
+  uint32_t nowMs = millis();
+  if (fishSuspectSinceMs == 0) {
+    fishSuspectSinceMs = nowMs;
+    fishSuspectReadings = 0;
+    fishSuspectEvents++;
+    eventLog("fish reading " + String(v, 1) + " not believed: " + why);
+  }
+  fishSuspectReadings++;
+  fishSuspectReading = v;
+  fishSuspectWhy = why;
+  if (!fishFault && fishSuspectReadings >= FISH_FAULT_READINGS && nowMs - fishSuspectSinceMs >= FISH_FAULT_SECONDS * 1000UL) {
+    fishFault = true;
+    fishFaultSinceMs = nowMs;
+    fishFaultEvents++;
+    eventLog("FISH SENSOR FAULT: " + String(fishSuspectReadings) + " readings in " + String((nowMs - fishSuspectSinceMs) / 1000UL) +
+             " s not believed (" + why + ") - solenoid closed, pump off");
+  }
+  // in a fault the record shows what the sensor says (alert 16/17 says it is not believed); before that, control
+  // keeps the last trusted reading
+  return fishFault ? v : chinampaData.fishTankMeasuredHeight;
+}
+
+// ClearPause: the next reading is trusted whatever it says (the tank may really have been filled by hand)
+void clearFishFault(const String &who) {
+  if (fishSuspectSinceMs != 0) eventLog("fish sensor fault cleared by " + who + " (reading " + String(fishSuspectReading, 1) + ")");
+  fishSuspectSinceMs = 0;
+  fishSuspectReadings = 0;
+  fishFault = false;
+  fishTrustedCount = 0;
+}
+
 String learnedReport() {
   return "fishNoise=" + String(fishNoiseCm(), 2) + " sumpNoise=" + String(sumpNoiseCm(), 2) + " followGap=" + String(longestFollowGapMin(), 1) +
          "min sumpLow=" + String(learned.sumpLow, 1) + " spill=" + String(learned.spill, 1) + " longestOpening=" + String(longestOpeningMin(), 1) +
          "min | drains=" + String(learned.drains) + "/" + String(LEARN_MIN_DRAINS) + (fishLearned() ? "" : " (fish: starting values)") +
          " sumpMinutes=" + String(learned.sumpMinutes) + "/" + String(LEARN_MIN_SUMP_MINUTES) + (sumpLearned() ? "" : " (sump: starting values)") +
          " | followMin=" + String(followMinCm(), 2) + "cm window=" + String(followWindowSeconds() / 60) + "min release=" + String(pauseReleaseCm(), 2) +
-         "cm sumpCeiling=" + String(sumpCeilingCm(), 1) + "cm maxDrain=" + String(maxDrainSeconds() / 60) + "min";
+         "cm sumpCeiling=" + String(sumpCeilingCm(), 1) + "cm maxDrain=" + String(maxDrainSeconds() / 60) + "min" +
+         " | fishStep=" + String(fishStepCm, 2) + "cm fishJumpLimit=" + String(fishJumpLimitCm(), 1) + "cm";
 }
 uint8_t currentFunctionValue = 10;
 
@@ -656,10 +823,15 @@ void processLora(int packetSize) {
       chinampaData.secondsSinceLastFishTankData = 0;
       chinampaData.minimumFishTankLevel = fishTankDSD.troughlevelminimumcm;
       chinampaData.maximumFishTankLevel = fishTankDSD.troughlevelmaximumcm;
-      // -99 = the Daffodil got no reading; 0 is Chinampa's "no reading" (alert 7)
-      chinampaData.fishTankMeasuredHeight = fishTankDSD.measuredHeight < 0 ? 0 : fishTankDSD.measuredHeight;
-      learnFishReading(chinampaData.fishTankMeasuredHeight);
       chinampaData.fishTankHeight = fishTankDSD.maximumScepticHeight;
+      // -99 = the Daffodil got no reading; 0 is Chinampa's "no reading" (alert 7)
+      {
+        float raw = fishTankDSD.measuredHeight < 0 ? 0 : fishTankDSD.measuredHeight;
+        bool wasSuspect = fishSuspectSinceMs != 0;
+        chinampaData.fishTankMeasuredHeight = acceptFishReading(raw);  // 2026-12-02: see "Fish sensor plausibility"
+        if (fishSuspectSinceMs == 0) learnFishReading(raw);
+        else if (!wasSuspect) Serial.println("fish reading " + String(raw) + " not believed: " + fishSuspectWhy);
+      }
 
       Serial.println("Data received from FishTank fishTankMeasuredHeight=" + String(chinampaData.fishTankMeasuredHeight));
       leds[3] = CRGB(0, 255, 0);
@@ -1026,6 +1198,7 @@ bool acceptDeviceCommand(const DeviceCommandRecord &c) {
   if (c.command == DEVICE_COMMAND_CLEAR_PAUSE) {
     const char *who = c.sender == DEVICE_COMMAND_SENDER_ANNABELLE ? "Annabelle" : c.sender == DEVICE_COMMAND_SENDER_PAULA ? "Paula" : "LoRa";
     if (pauseCode != 0) eventLog("system pause " + String(pauseCode) + " cleared by " + who + " over LoRa (fish reading " + String(chinampaData.fishTankMeasuredHeight) + ")");
+    clearFishFault(String(who) + " over LoRa");
     pauseCode = 0;
     savePause();
     chinampaData.alertcode = 99;
@@ -1586,6 +1759,42 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
 
 }
 
+  // ---- Fish sensor fault (2026-12-02, see "Fish sensor plausibility"): solenoid closed, pump off ----
+  {
+    static uint8_t lastFishFaultCode = 0;
+    static uint32_t lastFishFaultSendMs = 0;
+    uint8_t code = 0;
+    if (fishFault && chinampaData.secondsSinceLastFishTankData <= chinampaData.fishTankStaleDataSeconds) {
+      code = millis() - fishFaultSinceMs >= followWindowSeconds() * 1000UL ? ALERT_FISH_SENSOR_FAULT : ALERT_FISH_SENSOR_SUSPECT;
+      digitalWrite(PUMP_RELAY_PIN, LOW);
+      digitalWrite(FISH_OUTPUT_SOLENOID_RELAY, LOW);
+      chinampaData.pumprelaystatus = false;
+      chinampaData.fishtankoutflowsolenoidrelaystatus = false;
+      chinampaData.alertstatus = true;
+      chinampaData.alertcode = code;
+      leds[3] = CRGB(255, 0, 255);
+      leds[5] = CRGB(255, 0, 0);
+      leds[6] = CRGB(255, 0, 0);
+      leds[7] = CRGB(255, 0, 255);
+      FastLED.show();
+      // on every change, and every 5 min so a lost LoRa packet cannot hide it from Annabelle
+      if (code != lastFishFaultCode || millis() - lastFishFaultSendMs > 300000UL) {
+        lastFishFaultSendMs = millis();
+        sendAMessage = true;
+      }
+    } else {
+      if (lastFishFaultCode != 0) sendAMessage = true;  // Annabelle sees it end ("OK again")
+      // a reading not believed yet (before the fault): the pump stays off, so the next reading is still judged
+      // with the pump off - a pump burst would otherwise let the stuck reading in as "trusted"
+      if (fishSuspectSinceMs != 0) {
+        digitalWrite(PUMP_RELAY_PIN, LOW);
+        chinampaData.pumprelaystatus = false;
+      }
+    }
+    lastFishFaultCode = code;
+  }
+  if (chinampaData.pumprelaystatus) lastPumpOnMs = millis();
+
   // ---- System pause: the fish tank must follow the actuators, and a drain opening has a time budget ----
   // (2026-11-23, limits from "Learned limits"). Runs after every branch above has set the relays for this cycle.
   {
@@ -1832,10 +2041,7 @@ void restartWifi() {
   leds[2] = CRGB(255, 0, 255);
   leds[3] = CRGB(255, 0, 255);
   leds[5] = CRGB(255, 0, 255);
-  leds[9] = CRGB(255, 0, 255);
-  leds[11] = CRGB(255, 0, 255);
-  leds[12] = CRGB(255, 0, 255);
-  leds[13] = CRGB(255, 0, 255);
+  // (2026-12-01: leds[9], [11], [12], [13] removed - NUM_LEDS is 8, they wrote past the end of the array)
   FastLED.show();
   if (!initiatedWifi) {
 
@@ -2195,6 +2401,16 @@ void webStateJson(AsyncWebServerRequest *request) {
   j["pauseFish"] = pauseFish;
   j["releaseCm"] = pauseReleaseCm();
   j["test"] = testAlertUntilMs ? (int32_t)(testAlertUntilMs - millis()) / 1000 : 0;
+  // fish sensor plausibility (2026-12-02): 0 none, 1 readings ignored, 2 fault (alert 16/17)
+  JsonObject fs = j["fishSensor"].to<JsonObject>();
+  fs["state"] = fishFault ? 2 : (fishSuspectSinceMs ? 1 : 0);
+  fs["reading"] = fishSuspectReading;
+  fs["trusted"] = fishTrustedBaseline();
+  fs["why"] = fishSuspectWhy;
+  fs["secs"] = fishSuspectSinceMs ? (millis() - fishSuspectSinceMs) / 1000UL : 0;
+  fs["limit"] = fishJumpLimitCm();
+  fs["suspects"] = fishSuspectEvents;
+  fs["faults"] = fishFaultEvents;
   JsonObject f = j["fish"].to<JsonObject>();
   f["d"] = chinampaData.fishTankMeasuredHeight;
   f["h"] = chinampaData.fishTankHeight;
@@ -2228,6 +2444,13 @@ void webStateJson(AsyncWebServerRequest *request) {
   d["sumpRejects"] = sumpRejectCount;
   d["noise"] = noiseFloorDbm;
   d["learned"] = learnedReport();
+  // the status LEDs as the board shows them now, "#rrggbb" (2026-12-01, like Gloria's page)
+  JsonArray l = j["leds"].to<JsonArray>();
+  for (int i = 0; i < NUM_LEDS; i++) {
+    char c[8];
+    snprintf(c, sizeof(c), "#%02x%02x%02x", leds[i].r, leds[i].g, leds[i].b);
+    l.add(c);
+  }
   AsyncResponseStream *response = request->beginResponseStream("application/json");
   response->addHeader("Cache-Control", "no-store");
   serializeJson(j, *response);
@@ -2332,6 +2555,7 @@ void handleWebAction() {
   if (a == WEB_ACTION_CLEAR_PAUSE) {
     // as ClearPause over LoRa: the next record (sent now) shows no pause code
     if (pauseCode != 0) eventLog("system pause " + String(pauseCode) + " cleared from " + who + " (fish reading " + String(chinampaData.fishTankMeasuredHeight) + ")");
+    clearFishFault(who);
     pauseCode = 0;
     savePause();
     chinampaData.alertcode = 99;
@@ -2966,6 +3190,7 @@ void loop() {
     } else if (command.startsWith("ClearPause")) {
       // ends a system pause (alerts 11/12/13) once the fish tank sensor, solenoid and pump have been checked
       if (pauseCode != 0) eventLog("system pause " + String(pauseCode) + " cleared by command (fish reading " + String(chinampaData.fishTankMeasuredHeight) + ")");
+      clearFishFault("command");
       pauseCode = 0;
       savePause();
       Serial.println("Ok-ClearPause");

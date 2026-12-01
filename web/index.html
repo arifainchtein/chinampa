@@ -65,6 +65,12 @@ hr { border:0; border-top:1px solid var(--line); margin:14px 0; }
 .alert ul { margin:8px 0 0 18px; padding:0; }
 .msg { font-size:14px; margin-top:8px; }
 pre { white-space:pre-wrap; word-break:break-word; font-size:12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; max-height:420px; overflow:auto; }
+.leds { display:flex; flex-wrap:wrap; justify-content:center; column-gap:18px; row-gap:10px; }
+.ledgrp { display:flex; }
+.led { width:62px; text-align:center; flex:0 0 auto; }
+.led .dot { width:20px; height:20px; border-radius:50%; margin:0 auto 4px auto; box-sizing:border-box; }
+.led .nm { font-size:11px; font-weight:bold; line-height:1.2; }
+.led .mn { font-size:10px; color:#777; line-height:1.2; }
 #offline { display:none; background:var(--grey); color:#fff; text-align:center; padding:6px; border-radius:6px; margin-bottom:10px; font-size:14px; }
 </style>
 </head>
@@ -86,6 +92,7 @@ pre { white-space:pre-wrap; word-break:break-word; font-size:12px; background:va
     <span id="ssid" style="flex:1;text-align:right"></span><i class="fas fa-wifi" id="wifiicon" style="font-size:20px;color:var(--blue)"></i>
   </div>
 
+  <div class="card" style="margin-bottom:14px"><div class="bd" style="padding:10px 4px"><div class="leds" id="leds"></div></div></div>
   <div id="alertbox"></div>
   <div class="pills" id="pills"></div>
 
@@ -160,7 +167,8 @@ var ALERTS = {0:'Starting up', 1:'Fish tank data stale', 2:'Sump data stale', 3:
   7:'Fish tank sensor: no reading', 8:'Sump sensor: no reading', 9:'Fish tank and sump sensors: no reading',
   10:'Sump at its ceiling - solenoid held closed', 11:'SYSTEM PAUSE: fish tank level did not drop with the solenoid open',
   12:'SYSTEM PAUSE: solenoid open longer than the water budget', 13:'SYSTEM PAUSE: fish tank level did not rise with the pump on',
-  14:'Test alert', 15:'Sump high - solenoid held closed'};
+  14:'Test alert', 15:'Sump high - solenoid held closed',
+  16:'Fish tank sensor fault - its reading is not believed', 17:'Fish tank sensor reading not believed'};
 var CHECKS = {11:['Is the fish tank sensor clean and dry? Condensation makes it read "too full".', 'Does its reading match the real water level?', 'Is the solenoid or the outlet stuck or blocked?'],
   12:['Does the fish tank sensor reading match the real level? (a sensor stuck at "too full" keeps the solenoid open)', 'Is the sump close to overflowing?'],
   13:['Is the pump running and pushing water?', 'Is the fish tank sensor reading the real level?']};
@@ -219,6 +227,15 @@ function render() {
       (s.pause == 12 ? 'A 12 never restarts by itself.' : 'It restarts by itself if that reading moves ' + s.releaseCm.toFixed(1) + ' cm and stops saying "too full" for 2 minutes - unless this is the 3rd pause in 24 hours.') + '</div>' +
       '<b style="display:block;margin-top:8px">Before you clear it:</b><ul>' + checks + '</ul>' +
       '<button class="btn red huge" id="clearpause">Clear pause</button><div class="msg" id="pausemsg"></div></div>';
+  } else if (s.fishSensor && s.fishSensor.state == 2) {
+    var fs = s.fishSensor;
+    a = '<div class="alert pause"><h3>Fish tank sensor fault - alert ' + s.alert + '</h3>' +
+      '<div>The sensor reads ' + fs.reading.toFixed(1) + ' cm, but the last believable readings were ' + fs.trusted.toFixed(1) +
+      ' cm, and with the pump off the fish tank cannot have filled (' + esc(fs.why) + '). The solenoid is closed and the pump is off.</div>' +
+      '<div class="note" style="color:inherit">For ' + Math.round(fs.secs / 60) + ' min. It restarts by itself with the first believable reading.</div>' +
+      '<b style="display:block;margin-top:8px">Before you clear it:</b><ul><li>Is there condensation (water drops) on the fish tank sensor? Dry it.</li>' +
+      '<li>Does its reading match the real water level? If you filled the tank by hand, Clear trusts the new level.</li></ul>' +
+      '<button class="btn red huge" id="clearpause">Clear</button><div class="msg" id="pausemsg"></div></div>';
   } else if (s.test > 0) {
     a = '<div class="alert test"><h3>Test alert (14)</h3>Ends in ' + Math.ceil(s.test / 60) + ' min. The pump and solenoid are working normally.</div>';
   } else if (s.alert != 99 && s.alert !== undefined) {
@@ -226,12 +243,14 @@ function render() {
   }
   // keep the button (and its message) if the pause is still showing
   var box = $('alertbox');
-  if (box.getAttribute('data-k') !== String(s.pause) + '/' + s.alert + '/' + (s.test > 0)) {
+  var k = String(s.pause) + '/' + s.alert + '/' + (s.test > 0) + '/' + (s.fishSensor ? s.fishSensor.state : 0);
+  if (box.getAttribute('data-k') !== k) {
     box.innerHTML = a;
-    box.setAttribute('data-k', String(s.pause) + '/' + s.alert + '/' + (s.test > 0));
+    box.setAttribute('data-k', k);
     if ($('clearpause')) $('clearpause').onclick = clearPause;
   }
 
+  drawLeds(s);
   var f = drawTank('fish', s.fish), u = drawTank('sump', s.sump);
   $('flow-v').textContent = s.flow.toFixed(1);
   $('pump-v').innerHTML = s.pump ? '<b style="color:var(--green)">ON</b>' : 'off';
@@ -271,6 +290,37 @@ function render() {
   $('learned').innerHTML = d.learned.replace(/\|/g, ' ').split(/\s+/).filter(function(x) { return x; }).map(function(x) {
     var i = x.indexOf('='); return i > 0 ? row(x.slice(0, i), esc(x.slice(i + 1))) : '<div class="note">' + esc(x) + '</div>';
   }).join('');
+}
+
+// ---- the 8 status LEDs, as the board shows them now (colours set in chinampa.ino), grouped 3 | 3 | 2
+var LED_NAMES = {'#00ff00':'green', '#0000ff':'blue', '#ff0000':'red', '#ff00ff':'purple', '#ffff00':'yellow', '#00ffff':'cyan', '#ffffff':'white', '#000000':'off'};
+var LED_SHOWN = {green:'#2ecc40', blue:'#1e6fff', red:'#e8262b', purple:'#c03fd8', yellow:'#ffd400', cyan:'#22d3ee', white:'#ffffff'};
+var LED_INFO = [
+  ['WiFi', {blue:'on the Sump WiFi', green:'access point', red:'WiFi setup failed', yellow:'starting', off:'off'}],
+  ['LoRa', {green:'active', blue:'sending', red:'failed', purple:'WiFi restarting', yellow:'starting', off:'off'}],
+  ['DS', {yellow:'upload off', green:'uploading', blue:'uploaded', red:'upload failed', purple:'WiFi restarting'}],
+  ['Fish data', {green:'fresh', red:'stale / no flow', purple:'PAUSED', off:'-'}],
+  ['Sump data', {green:'fresh (LoRa)', cyan:'fresh (WiFi)', red:'stale', off:'-'}],
+  ['Alert', {off:'all OK', red:'alert', purple:'low water / sensor'}],
+  ['Pump', {green:'on', red:'off - stale / alert', purple:'off - sump low', yellow:'off - fish full', off:'off'}],
+  ['Solenoid', {green:'open', blue:'open - fish too full', red:'closed - stale / alert', purple:'closed - held', off:'closed - fish low'}]
+];
+function drawLeds(s) {
+  if (!s.leds) { $('leds').parentNode.parentNode.style.display = 'none'; return; }
+  function cell(i) {
+    var name = LED_NAMES[String(s.leds[i]).toLowerCase()];
+    var shown = name ? LED_SHOWN[name] : s.leds[i];
+    if (name === 'off') shown = null;
+    var text = name ? (LED_INFO[i][1][name] || name) : s.leds[i];
+    if (i == 5 && name && name != 'off' && s.alert != 99) text = 'alert ' + s.alert;
+    if (i == 7 && name == 'purple') text = s.pause ? 'closed - PAUSED' : (s.alert == 10 || s.alert == 15) ? 'closed - sump high' : 'closed - held';
+    if (i == 3 && name == 'purple' && !s.pause) text = 'low water';
+    var dot = shown ? 'background:' + shown + ';box-shadow:0 0 7px ' + shown + ';' : 'background:#e3e6ea;border:1px solid #c8ccd2;';
+    if (name === 'white') dot += 'border:1px solid #c8ccd2;';
+    return '<div class="led"><div class="dot" style="' + dot + '"></div><div class="nm">' + (i + 1) + ' ' + LED_INFO[i][0] + '</div><div class="mn">' + esc(text) + '</div></div>';
+  }
+  function group(a, b) { var h = ''; for (var i = a; i < b && i < s.leds.length; i++) h += cell(i); return '<div class="ledgrp">' + h + '</div>'; }
+  $('leds').innerHTML = group(0, 3) + group(3, 6) + group(6, 8);
 }
 
 function poll() {
