@@ -27,6 +27,7 @@
 #include <LinkHealthTracker.h>
 #include <esp_arduino_version.h>
 #include <Preferences.h>          // the system pause survives a reboot (2026-11-23)
+#include "WebPage.h"              // the web page, gzipped (build_web.py from web/index.html, 2026-12-01)
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include <esp_core_dump.h>  // crash capture needs the IDF 5 core-dump API (core 3.x); chinampa builds on core 2.0.17 too
 #endif
@@ -111,7 +112,9 @@ const uint32_t FIRMWARE_BUILD = VitalSignsTracker::buildStamp(__DATE__, __TIME__
 //     a test alert (DEVICE_COMMAND_TEST_ALERT: code 14 for 5 min, pump untouched; also TestAlert at the serial
 //     port); the drain cap (12) counts only over-full draining; learned limits; GetSerialNumber,
 //     GetProductDefinition and SetProductDefinition as Daffodil (PaulaDeployer's upgrade no longer ends in an error).
-const int firmwareVersion = 6;
+// 7 = 2026-12-01: a web page on the Sump's WiFi (http://<Chinampa's IP>/, Daffodil-style: settings, power,
+//     diagnostics, sensor pills) with a Clear pause button - a stuck pause no longer needs Paula or the serial port.
+const int firmwareVersion = 7;
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 #define VITAL_SIGNS_GAP_MS 1000                          // after the data packet, so Annabelle has read it
 #define VITAL_SIGNS_INTERVAL_MS (10UL * 60UL * 1000UL)
@@ -1840,6 +1843,7 @@ void restartWifi() {
     FastLED.show();
     // Serial.print(F("Before Starting Wifi cap="));
     // Serial.println(digitalStablesData.capacitorVoltage);
+    addWebPageRoutes();
     wifiManager.start();
     initiatedWifi = true;
   }
@@ -2142,6 +2146,217 @@ void recordCoreDump() {
 #endif
 }
 
+// ---- Chinampa's web page (2026-12-01, v7) ----
+// A Daffodil-style page (settings cog, power, diagnostics, a pill per sensor) at http://<Chinampa's IP>/ on the
+// Sump's WiFi, so a stuck system can be seen and its pause cleared from a phone - before, ClearPause needed the
+// serial port or Paula over LoRa. The page is web/index.html, gzipped into WebPage.h by build_web.py (in flash,
+// so any firmware flash brings it). Its routes are added before ChinampaWifiManager::start() adds its own, so
+// "/" is this page; the old page is still at /index.html.
+//   GET  /api/state   everything the page shows (JSON)
+//   GET  /api/log     the end of the event log
+//   POST /api/action  do=clearpause | testalert | setgps (lat, lon) | setqfactor (q)
+// The web server runs in its own task: an action is only queued here and done by loop() (handleWebAction), so
+// the pause, NVS and LoRa are only ever touched from loop().
+#define WEB_ACTION_NONE 0
+#define WEB_ACTION_CLEAR_PAUSE 1
+#define WEB_ACTION_TEST_ALERT 2
+#define WEB_ACTION_SET_GPS 3
+#define WEB_ACTION_SET_QFACTOR 4
+volatile uint8_t webAction = WEB_ACTION_NONE;
+float webActionArg1 = 0, webActionArg2 = 0;
+String webActionFrom = "";
+bool webPageRoutesAdded = false;
+
+void webStateJson(AsyncWebServerRequest *request) {
+  JsonDocument j;
+  char ts[24];
+  snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d", currentTimerRecord.year, currentTimerRecord.month,
+           currentTimerRecord.date, currentTimerRecord.hour, currentTimerRecord.minute, currentTimerRecord.second);
+  char sn[17];
+  for (int i = 0; i < 8; i++) snprintf(sn + 2 * i, 3, "%02X", chinampaData.serialnumberarray[i]);
+  j["name"] = chinampaData.devicename;
+  j["short"] = chinampaData.deviceshortname;
+  j["serial"] = sn;
+  j["fw"] = firmwareVersion;
+  j["build"] = FIRMWARE_BUILD_TIME;
+  j["time"] = ts;
+  j["uptime"] = (uint32_t)(millis() / 1000UL);
+  j["lat"] = chinampaData.latitude;
+  j["lon"] = chinampaData.longitude;
+  bool wifiUp = WiFi.status() == WL_CONNECTED;
+  j["wifiUp"] = wifiUp;
+  j["ssid"] = WiFi.SSID();
+  j["rssi"] = wifiUp ? WiFi.RSSI() : 0;
+  j["ip"] = wifiUp ? WiFi.localIP().toString() : String(chinampaData.ipAddress);
+  j["lora"] = loraActive;
+  j["alert"] = chinampaData.alertcode;
+  j["pause"] = pauseCode;
+  j["pauseReason"] = pauseReason(pauseCode);
+  j["pauseFish"] = pauseFish;
+  j["releaseCm"] = pauseReleaseCm();
+  j["test"] = testAlertUntilMs ? (int32_t)(testAlertUntilMs - millis()) / 1000 : 0;
+  JsonObject f = j["fish"].to<JsonObject>();
+  f["d"] = chinampaData.fishTankMeasuredHeight;
+  f["h"] = chinampaData.fishTankHeight;
+  f["min"] = chinampaData.minimumFishTankLevel;
+  f["max"] = chinampaData.maximumFishTankLevel;
+  f["age"] = chinampaData.secondsSinceLastFishTankData;
+  f["stale"] = chinampaData.fishTankStaleDataSeconds;
+  JsonObject s = j["sump"].to<JsonObject>();
+  s["d"] = chinampaData.sumpTroughMeasuredHeight;
+  s["h"] = chinampaData.sumpTroughHeight;
+  s["min"] = chinampaData.minimumSumpTroughLevel;
+  s["max"] = chinampaData.maximumSumpTroughLevel;
+  s["age"] = chinampaData.secondsSinceLastSumpTroughData;
+  s["stale"] = chinampaData.sumpTroughStaleDataSeconds;
+  j["pump"] = chinampaData.pumprelaystatus;
+  j["sol"] = chinampaData.fishtankoutflowsolenoidrelaystatus;
+  j["flow"] = chinampaData.fishtankoutflowflowRate;
+  j["qf"] = chinampaData.fishtankoutQFactor;
+  JsonObject p = j["power"].to<JsonObject>();
+  p["rtc"] = chinampaData.rtcBatVolt;
+  p["temp"] = chinampaData.microtemperature;
+  JsonObject d = j["diag"].to<JsonObject>();
+  d["boot"] = resetReasonName(esp_reset_reason());
+  d["crash"] = lastCrash;
+  d["heap"] = ESP.getFreeHeap();
+  d["minHeap"] = ESP.getMinFreeHeap();
+  d["wifiDrops"] = wifiDropCount;
+  d["wifiReconnects"] = wifiReconnectCount;
+  d["wifiDown"] = wifiDownSeconds;
+  d["pullFails"] = sumpPullFailStreak;
+  d["sumpRejects"] = sumpRejectCount;
+  d["noise"] = noiseFloorDbm;
+  d["learned"] = learnedReport();
+  AsyncResponseStream *response = request->beginResponseStream("application/json");
+  response->addHeader("Cache-Control", "no-store");
+  serializeJson(j, *response);
+  request->send(response);
+}
+
+// the end of the event log: the newest ~8 KB (the current file, topped up from the previous one)
+void webEventLog(AsyncWebServerRequest *request) {
+  const size_t want = 8192;
+  String out;
+  out.reserve(want + 256);
+  out = "LastCrash=" + (lastCrash.length() ? lastCrash : String("none")) + "\n";
+  if (fsMounted) {
+    File cur = LittleFS.open(EVENT_LOG_FILE, "r");
+    size_t curSize = cur ? cur.size() : 0;
+    if (curSize < want) {
+      File old = LittleFS.open(EVENT_LOG_OLD_FILE, "r");
+      if (old) {
+        size_t need = want - curSize;
+        if (old.size() > need) {
+          old.seek(old.size() - need);
+          old.readStringUntil('\n');  // start on a whole line
+        }
+        out += old.readString();
+        old.close();
+      }
+    }
+    if (cur) {
+      if (curSize > want) {
+        cur.seek(curSize - want);
+        cur.readStringUntil('\n');
+      }
+      out += cur.readString();
+      cur.close();
+    }
+  } else {
+    out += "(LittleFS not mounted - no event log)\n";
+  }
+  AsyncWebServerResponse *response = request->beginResponse(200, "text/plain; charset=utf-8", out);
+  response->addHeader("Cache-Control", "no-store");
+  request->send(response);
+}
+
+void webActionReply(AsyncWebServerRequest *request, bool ok, const char *msg) {
+  String body = String("{\"ok\":") + (ok ? "true" : "false") + ",\"msg\":\"" + msg + "\"}";
+  request->send(ok ? 200 : 400, "application/json", body);
+}
+
+void webActionRequest(AsyncWebServerRequest *request) {
+  if (!request->hasParam("do", true)) return webActionReply(request, false, "no action");
+  if (webAction != WEB_ACTION_NONE) return webActionReply(request, false, "busy with the last one - try again");
+  String what = request->getParam("do", true)->value();
+  webActionFrom = request->client() ? request->client()->remoteIP().toString() : String("?");
+  if (what == "clearpause") {
+    webAction = WEB_ACTION_CLEAR_PAUSE;
+    return webActionReply(request, true, "Clear pause sent - the page updates in a few seconds");
+  }
+  if (what == "testalert") {
+    webAction = WEB_ACTION_TEST_ALERT;
+    return webActionReply(request, true, "Test alert started (5 min)");
+  }
+  if (what == "setgps") {
+    if (!request->hasParam("lat", true) || !request->hasParam("lon", true)) return webActionReply(request, false, "need lat and lon");
+    float lat = request->getParam("lat", true)->value().toFloat(), lon = request->getParam("lon", true)->value().toFloat();
+    if (fabs(lat) > 90 || fabs(lon) > 180 || (lat == 0 && lon == 0)) return webActionReply(request, false, "not a valid position");
+    webActionArg1 = lat;
+    webActionArg2 = lon;
+    webAction = WEB_ACTION_SET_GPS;
+    return webActionReply(request, true, "GPS saved");
+  }
+  if (what == "setqfactor") {
+    float q = request->hasParam("q", true) ? request->getParam("q", true)->value().toFloat() : 0;
+    if (q <= 0 || q > 10000) return webActionReply(request, false, "qFactor must be a positive number");
+    webActionArg1 = q;
+    webAction = WEB_ACTION_SET_QFACTOR;
+    return webActionReply(request, true, "qFactor saved");
+  }
+  webActionReply(request, false, "unknown action");
+}
+
+// called before the first ChinampaWifiManager::start(), so these routes come first
+void addWebPageRoutes() {
+  if (webPageRoutesAdded) return;
+  webPageRoutesAdded = true;
+  AsyncWebServer &server = wifiManager.webServer();
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
+    AsyncWebServerResponse *response = request->beginResponse(200, "text/html", WEB_PAGE_GZ, WEB_PAGE_GZ_LEN);
+    response->addHeader("Content-Encoding", "gzip");
+    response->addHeader("Cache-Control", "no-cache");
+    request->send(response);
+  });
+  server.on("/api/state", HTTP_GET, webStateJson);
+  server.on("/api/log", HTTP_GET, webEventLog);
+  server.on("/api/action", HTTP_POST, webActionRequest);
+}
+
+// loop(): does what the page asked for
+void handleWebAction() {
+  uint8_t a = webAction;
+  if (a == WEB_ACTION_NONE) return;
+  String who = "the web page (" + webActionFrom + ")";
+  if (a == WEB_ACTION_CLEAR_PAUSE) {
+    // as ClearPause over LoRa: the next record (sent now) shows no pause code
+    if (pauseCode != 0) eventLog("system pause " + String(pauseCode) + " cleared from " + who + " (fish reading " + String(chinampaData.fishTankMeasuredHeight) + ")");
+    pauseCode = 0;
+    savePause();
+    chinampaData.alertcode = 99;
+    sendMessage();
+  } else if (a == WEB_ACTION_TEST_ALERT) {
+    startTestAlert(5, who.c_str());
+    if (pauseCode == 0) {
+      chinampaData.alertstatus = true;
+      chinampaData.alertcode = CHINAMPA_ALERT_TEST;
+    }
+    sendMessage();
+  } else if (a == WEB_ACTION_SET_GPS) {
+    chinampaData.latitude = webActionArg1;
+    chinampaData.longitude = webActionArg2;
+    onGpsSaved(webActionArg1, webActionArg2);
+    eventLog("GPS set to " + String(webActionArg1, 6) + "," + String(webActionArg2, 6) + " from " + who);
+  } else if (a == WEB_ACTION_SET_QFACTOR) {
+    double q = webActionArg1;
+    secretManager.saveChinampaParameters(q);
+    chinampaData.fishtankoutQFactor = webActionArg1;
+    eventLog("fish qFactor set to " + String(webActionArg1, 2) + " from " + who);
+  }
+  webAction = WEB_ACTION_NONE;
+}
+
 void setup() {
   vitalSigns.captureBoot();  // reset reason only, no I/O
   Serial.begin(115200);
@@ -2301,6 +2516,7 @@ void setup() {
   if (!initiatedWifi) {
     Serial.print(F("Before Starting Wifi"));
     wifiManager.setGpsSavedCallback(onGpsSaved);  // the page's GPS form is kept across reboots (2026-11-11)
+    addWebPageRoutes();                           // v7 page at "/" - before start() adds the old routes
     wifiManager.start();
     initiatedWifi = true;
   }
@@ -2387,6 +2603,7 @@ void setup() {
 
 void loop() {
   // put your main code here, to run repeatedly:
+  handleWebAction();  // Clear pause etc. from the web page (2026-12-01)
   if (loraDio0Fired) {
     loraDio0Fired = false;
     int packetSize = LoRa.parsePacket();

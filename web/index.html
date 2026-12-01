@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<!-- Chinampa's own page (2026-12-01, firmware v7), laid out like Daffodil's: the cog = settings, the bolt =
+     power, the pulse = diagnostics, LoRa / R in the header, a pill per sensor. Served gzipped from flash
+     (WebPage.h, made by build_web.py) at http://<Chinampa's IP>/ on the Sump's WiFi. Data: GET /api/state
+     every 5 s; buttons: POST /api/action (do=clearpause|testalert|setgps|setqfactor); event log: GET /api/log.
+     Edit this file, run  python3 build_web.py , compile. The old page is still at /index.html. -->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chinampa</title>
+<link rel="stylesheet" href="icons.css">
+<style>
+:root { --blue:#0d6efd; --green:#198754; --red:#dc3545; --amber:#f59f00; --grey:#6c757d; --line:#dee2e6; --bg:#f8f9fa; --purple:#7048e8; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif; color:#212529; background:#fff; }
+.wrap { max-width:1100px; margin:0 auto; padding:16px; }
+header { display:flex; align-items:center; gap:12px; }
+header img { width:64px; height:64px; }
+header .who { flex:1; min-width:0; }
+header h5 { font-size:24px; margin:0; }
+header h6 { font-size:15px; margin:4px 0 0 0; color:var(--grey); font-weight:normal; }
+.icons { display:flex; flex-direction:column; align-items:center; gap:10px; }
+.icons a { text-decoration:none; cursor:pointer; line-height:1; }
+.icons .fas { font-size:24px; }
+.pulse { width:28px; height:24px; color:var(--red); }
+hr { border:0; border-top:1px solid var(--line); margin:14px 0; }
+.linkbar { display:flex; align-items:center; gap:14px; font-size:14px; border:1px solid var(--line); border-radius:6px; padding:6px 10px; margin-bottom:10px; flex-wrap:wrap; }
+.linkbar b { font-weight:600; }
+.pills { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
+.pill { border-radius:999px; padding:6px 14px; font-size:15px; font-weight:600; color:#fff; background:var(--grey); white-space:nowrap; }
+.pill.blue { background:var(--blue); } .pill.green { background:var(--green); } .pill.red { background:var(--red); }
+.pill.amber { background:var(--amber); color:#212529; } .pill.purple { background:var(--purple); } .pill.off { background:#e9ecef; color:#495057; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:12px; }
+.card { border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#fff; }
+.card .hd { background:var(--bg); border-bottom:1px solid var(--line); padding:8px 12px; font-size:20px; font-weight:500; display:flex; align-items:center; }
+.card .hd span { flex:1; }
+.card .bd { padding:12px; }
+.card .ft { background:var(--bg); border-top:1px solid var(--line); padding:8px 12px; font-size:14px; color:var(--grey); }
+.big { font-size:64px; font-weight:500; text-align:center; line-height:1.1; }
+.big small { font-size:22px; color:var(--grey); }
+.state { text-align:center; font-weight:600; margin-top:4px; }
+.bar { position:relative; height:14px; border-radius:7px; background:#e9ecef; margin:10px 0 4px 0; overflow:hidden; }
+.bar .band { position:absolute; top:0; bottom:0; background:rgba(25,135,84,.25); }
+.bar .mark { position:absolute; top:-2px; bottom:-2px; width:4px; margin-left:-2px; background:#212529; border-radius:2px; }
+.scale { display:flex; justify-content:space-between; font-size:12px; color:var(--grey); }
+.panel { display:none; margin-bottom:14px; }
+.panel.show { display:block; }
+.row { display:flex; justify-content:space-between; gap:10px; font-size:15px; padding:3px 0; border-bottom:1px dashed #eee; }
+.row span:last-child { text-align:right; word-break:break-word; }
+.sect { font-weight:600; font-size:16px; margin:12px 0 4px 0; border-bottom:1px solid var(--line); padding-bottom:2px; }
+.btn { border:0; border-radius:6px; padding:8px 14px; font-size:15px; cursor:pointer; color:#fff; background:var(--blue); }
+.btn.green { background:var(--green); } .btn.red { background:var(--red); } .btn.grey { background:var(--grey); } .btn.amber { background:var(--amber); color:#212529; }
+.btn:disabled { opacity:.5; cursor:default; }
+.btn.huge { font-size:20px; padding:14px 22px; width:100%; margin-top:12px; }
+.field { display:flex; margin:8px 0; }
+.field label { background:#e9ecef; border:1px solid #ced4da; border-right:0; border-radius:6px 0 0 6px; padding:7px 10px; font-size:15px; white-space:nowrap; }
+.field input { flex:1; min-width:0; border:1px solid #ced4da; border-radius:0 6px 6px 0; padding:7px 10px; font-size:15px; }
+.note { font-size:13px; color:var(--grey); margin:4px 0; }
+.alert { border-radius:8px; padding:14px; margin-bottom:14px; }
+.alert h3 { margin:0 0 6px 0; font-size:22px; }
+.alert.pause { background:#f8d7da; border:2px solid var(--red); color:#58151c; }
+.alert.warn { background:#fff3cd; border:1px solid #ffda6a; color:#664d03; }
+.alert.test { background:#e5dbff; border:1px solid var(--purple); color:#3b1f8f; }
+.alert ul { margin:8px 0 0 18px; padding:0; }
+.msg { font-size:14px; margin-top:8px; }
+pre { white-space:pre-wrap; word-break:break-word; font-size:12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; max-height:420px; overflow:auto; }
+#offline { display:none; background:var(--grey); color:#fff; text-align:center; padding:6px; border-radius:6px; margin-bottom:10px; font-size:14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="Chinampa.svg" alt="">
+    <div class="who"><h5 id="name">Chinampa</h5><h6 id="time">-</h6></div>
+    <div class="icons">
+      <a id="cog" title="Settings"><i class="fas fa-cog text-primary" style="color:var(--blue)"></i></a>
+      <a id="bolt" title="Power"><i class="fas fa-bolt" style="color:var(--amber)"></i></a>
+      <a id="diag" title="Diagnostics"><svg class="pulse" viewBox="0 0 28 24"><polyline points="1,13 7,13 10,5 15,20 18,10 20,13 27,13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/></svg></a>
+    </div>
+  </header>
+  <hr>
+  <div id="offline">Chinampa is not answering - retrying</div>
+  <div class="linkbar">
+    <b id="lora">LoRa</b><b id="relay" title="Relays Daffodil packets it hears">R</b><b id="gps">GPS</b>
+    <span id="ssid" style="flex:1;text-align:right"></span><i class="fas fa-wifi" id="wifiicon" style="font-size:20px;color:var(--blue)"></i>
+  </div>
+
+  <div id="alertbox"></div>
+  <div class="pills" id="pills"></div>
+
+  <!-- Settings (cog) -->
+  <div class="card panel" id="p-cog">
+    <div class="hd"><span>Settings</span></div>
+    <div class="bd">
+      <div id="sysinfo"></div>
+      <div class="sect">GPS</div>
+      <p class="note">Decimal, or degrees minutes seconds as the iPhone Compass shows them, e.g. 37 10 17 S.</p>
+      <div class="field"><label>Latitude</label><input id="lat" type="text"></div>
+      <div class="field"><label>Longitude</label><input id="lon" type="text"></div>
+      <div class="note" id="gpsprev"></div>
+      <button class="btn green" id="savegps">Save GPS</button>
+      <div class="sect">Fish tank outflow meter</div>
+      <p class="note">Pulses per litre. New value = current value x (Chinampa's reading / measured flow).</p>
+      <div class="field"><label>qFactor</label><input id="qf" type="number" step="any"></div>
+      <button class="btn green" id="saveqf">Save qFactor</button>
+      <div class="msg" id="cogmsg"></div>
+      <p class="note" style="margin-top:12px">The old Chinampa page is at <a href="/index.html">/index.html</a>.</p>
+    </div>
+    <div class="ft"><button class="btn green close">Close</button></div>
+  </div>
+
+  <!-- Power (bolt) -->
+  <div class="card panel" id="p-bolt">
+    <div class="hd"><span>Power</span></div>
+    <div class="bd" id="powerinfo"></div>
+    <div class="ft"><button class="btn green close">Close</button></div>
+  </div>
+
+  <!-- Diagnostics (pulse) -->
+  <div class="card panel" id="p-diag">
+    <div class="hd"><span>Diagnostics</span></div>
+    <div class="bd">
+      <div id="diaginfo"></div>
+      <div class="sect">Learned limits</div>
+      <div id="learned"></div>
+      <div class="sect">Emergency Channel</div>
+      <p class="note">Test alert: code 14 for 5 minutes - Annabelle should raise it on her page and the phone. The pump and solenoid are not touched.</p>
+      <button class="btn amber" id="testalert">Send test alert</button>
+      <div class="sect">Event log</div>
+      <button class="btn grey" id="loadlog">Show event log</button>
+      <pre id="log" style="display:none"></pre>
+      <div class="msg" id="diagmsg"></div>
+    </div>
+    <div class="ft"><button class="btn green close">Close</button></div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="hd"><span>Fish Tank</span></div>
+      <div class="bd"><div class="big" id="fish-v">-</div><div class="state" id="fish-s"></div>
+        <div class="bar"><div class="band" id="fish-band"></div><div class="mark" id="fish-mark"></div></div><div class="scale"><span>0</span><span id="fish-h"></span></div></div>
+      <div class="ft" id="fish-f"></div></div>
+    <div class="card"><div class="hd"><span>Sump</span></div>
+      <div class="bd"><div class="big" id="sump-v">-</div><div class="state" id="sump-s"></div>
+        <div class="bar"><div class="band" id="sump-band"></div><div class="mark" id="sump-mark"></div></div><div class="scale"><span>0</span><span id="sump-h"></span></div></div>
+      <div class="ft" id="sump-f"></div></div>
+    <div class="card"><div class="hd"><span>Fish Tank Outflow</span></div>
+      <div class="bd"><div class="big" id="flow-v">-</div></div>
+      <div class="ft">litres / min</div></div>
+    <div class="card"><div class="hd"><span>Pump &amp; Solenoid</span></div>
+      <div class="bd"><div class="row"><span>Pump</span><span id="pump-v">-</span></div><div class="row"><span>Fish tank solenoid</span><span id="sol-v">-</span></div><div class="row"><span>Board temperature</span><span id="temp-v">-</span></div></div>
+      <div class="ft" id="mode-f"></div></div>
+  </div>
+</div>
+
+<script>
+var S = null, failures = 0;
+var ALERTS = {0:'Starting up', 1:'Fish tank data stale', 2:'Sump data stale', 3:'Fish tank and sump data stale',
+  4:'Solenoid open but outflow under 2 L/min', 5:'Sump too low', 6:'System low on water',
+  7:'Fish tank sensor: no reading', 8:'Sump sensor: no reading', 9:'Fish tank and sump sensors: no reading',
+  10:'Sump at its ceiling - solenoid held closed', 11:'SYSTEM PAUSE: fish tank level did not drop with the solenoid open',
+  12:'SYSTEM PAUSE: solenoid open longer than the water budget', 13:'SYSTEM PAUSE: fish tank level did not rise with the pump on',
+  14:'Test alert', 15:'Sump high - solenoid held closed'};
+var CHECKS = {11:['Is the fish tank sensor clean and dry? Condensation makes it read "too full".', 'Does its reading match the real water level?', 'Is the solenoid or the outlet stuck or blocked?'],
+  12:['Does the fish tank sensor reading match the real level? (a sensor stuck at "too full" keeps the solenoid open)', 'Is the sump close to overflowing?'],
+  13:['Is the pump running and pushing water?', 'Is the fish tank sensor reading the real level?']};
+
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s).replace(/[&<>"]/g, function(c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function row(k, v) { return '<div class="row"><span>' + esc(k) + '</span><span>' + v + '</span></div>'; }
+function ago(s) { if (s < 0) return '-'; if (s < 90) return s + ' s ago'; if (s < 5400) return Math.round(s / 60) + ' min ago'; return (s / 3600).toFixed(1) + ' h ago'; }
+function dur(s) { var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + m + 'm'; }
+
+// A tank: the sensor reads the distance down to the water; depth = height - distance; min/max are depths.
+function tank(t) {
+  var r = {depth:null, cls:'grey', label:'no data'};
+  if (!t || t.d <= 0) { r.label = 'no reading'; r.cls = 'red'; return r; }
+  r.depth = t.h - t.d;
+  if (t.age > t.stale) { r.label = 'stale - ' + ago(t.age); return r; }
+  if (r.depth > t.max) { r.cls = 'blue'; r.label = 'too full'; }
+  else if (r.depth < t.min) { r.cls = 'red'; r.label = 'low'; }
+  else { r.cls = 'green'; r.label = 'in its band'; }
+  return r;
+}
+function drawTank(p, t) {
+  var r = tank(t);
+  $(p + '-v').innerHTML = r.depth === null ? '-' : r.depth.toFixed(1) + '<small> cm</small>';
+  $(p + '-s').textContent = r.label;
+  $(p + '-s').style.color = {blue:'var(--blue)', green:'var(--green)', red:'var(--red)', grey:'var(--grey)'}[r.cls];
+  var h = t.h > 0 ? t.h : 100;
+  $(p + '-band').style.left = Math.max(0, t.min / h * 100) + '%';
+  $(p + '-band').style.width = Math.max(0, (t.max - t.min) / h * 100) + '%';
+  $(p + '-mark').style.display = r.depth === null ? 'none' : '';
+  if (r.depth !== null) $(p + '-mark').style.left = Math.min(100, Math.max(0, r.depth / h * 100)) + '%';
+  $(p + '-h').textContent = h + ' cm';
+  $(p + '-f').textContent = 'sensor reads ' + t.d.toFixed(1) + ' cm · band ' + t.min + '-' + t.max + ' cm · ' + ago(t.age);
+  return r;
+}
+
+function render() {
+  var s = S;
+  document.title = s.name + ' - Chinampa';
+  $('name').textContent = s.name;
+  $('time').textContent = s.time + ' · v' + s.fw;
+  $('lora').style.color = s.lora ? 'var(--blue)' : 'var(--red)';
+  $('relay').style.color = s.lora ? 'var(--blue)' : 'var(--grey)';
+  $('gps').style.color = (s.lat || s.lon) ? 'var(--green)' : 'var(--grey)';
+  $('gps').title = s.lat + ', ' + s.lon;
+  $('ssid').textContent = s.ssid + (s.rssi ? ' (' + s.rssi + ' dBm)' : '');
+  $('wifiicon').style.color = s.wifiUp ? 'var(--blue)' : 'var(--red)';
+
+  // alert / pause
+  var a = '';
+  if (s.pause) {
+    var checks = (CHECKS[s.pause] || []).map(function(c) { return '<li>' + esc(c) + '</li>'; }).join('');
+    a = '<div class="alert pause"><h3>System paused - alert ' + s.pause + '</h3>' +
+      '<div>' + esc(s.pauseReason) + '. The solenoid is closed and the pump is off.</div>' +
+      '<div class="note" style="color:inherit">The fish tank read ' + s.pauseFish.toFixed(1) + ' cm when it stopped. ' +
+      (s.pause == 12 ? 'A 12 never restarts by itself.' : 'It restarts by itself if that reading moves ' + s.releaseCm.toFixed(1) + ' cm and stops saying "too full" for 2 minutes - unless this is the 3rd pause in 24 hours.') + '</div>' +
+      '<b style="display:block;margin-top:8px">Before you clear it:</b><ul>' + checks + '</ul>' +
+      '<button class="btn red huge" id="clearpause">Clear pause</button><div class="msg" id="pausemsg"></div></div>';
+  } else if (s.test > 0) {
+    a = '<div class="alert test"><h3>Test alert (14)</h3>Ends in ' + Math.ceil(s.test / 60) + ' min. The pump and solenoid are working normally.</div>';
+  } else if (s.alert != 99 && s.alert !== undefined) {
+    a = '<div class="alert warn"><h3>Alert ' + s.alert + '</h3>' + esc(ALERTS[s.alert] || 'unknown alert') + '</div>';
+  }
+  // keep the button (and its message) if the pause is still showing
+  var box = $('alertbox');
+  if (box.getAttribute('data-k') !== String(s.pause) + '/' + s.alert + '/' + (s.test > 0)) {
+    box.innerHTML = a;
+    box.setAttribute('data-k', String(s.pause) + '/' + s.alert + '/' + (s.test > 0));
+    if ($('clearpause')) $('clearpause').onclick = clearPause;
+  }
+
+  var f = drawTank('fish', s.fish), u = drawTank('sump', s.sump);
+  $('flow-v').textContent = s.flow.toFixed(1);
+  $('pump-v').innerHTML = s.pump ? '<b style="color:var(--green)">ON</b>' : 'off';
+  $('sol-v').innerHTML = s.sol ? '<b style="color:var(--blue)">OPEN</b>' : 'closed';
+  $('temp-v').textContent = s.power.temp + ' °C';
+  $('mode-f').textContent = s.pause ? 'held off by the pause' : 'automatic';
+
+  var pills = [];
+  function pill(cls, txt) { pills.push('<span class="pill ' + cls + '">' + esc(txt) + '</span>'); }
+  pill(s.pause ? 'red' : (s.alert == 99 ? 'green' : (s.alert == 14 ? 'purple' : 'amber')), s.pause ? 'PAUSED ' + s.pause : (s.alert == 99 ? 'Running' : 'Alert ' + s.alert));
+  pill(f.cls, 'Fish ' + (f.depth === null ? f.label : f.depth.toFixed(0) + ' cm ' + (f.cls == 'blue' ? '▲' : f.cls == 'red' ? '▼' : '')));
+  pill(u.cls, 'Sump ' + (u.depth === null ? u.label : u.depth.toFixed(0) + ' cm ' + (u.cls == 'blue' ? '▲' : u.cls == 'red' ? '▼' : '')));
+  pill(s.pump ? 'green' : 'off', 'Pump ' + (s.pump ? 'on' : 'off'));
+  pill(s.sol ? 'blue' : 'off', 'Solenoid ' + (s.sol ? 'open' : 'closed'));
+  pill(s.sol && s.flow < 2 ? 'amber' : (s.flow > 0 ? 'blue' : 'off'), 'Flow ' + s.flow.toFixed(1) + ' L/min');
+  pill(s.wifiUp ? (s.rssi > -75 ? 'green' : 'amber') : 'red', 'WiFi ' + (s.wifiUp ? s.rssi + ' dBm' : 'down'));
+  pill(s.lora ? 'blue' : 'red', 'LoRa ' + (s.lora ? 'on' : 'off'));
+  pill(s.power.rtc > 2.5 ? 'green' : 'amber', 'RTC bat ' + s.power.rtc.toFixed(2) + ' V');
+  $('pills').innerHTML = pills.join('');
+
+  $('sysinfo').innerHTML = row('Name', esc(s.name) + ' (' + esc(s.short) + ')') + row('Serial #', esc(s.serial)) + row('Firmware', 'v' + s.fw + ' · ' + esc(s.build)) +
+    row('IP address', esc(s.ip)) + row('WiFi', esc(s.ssid)) + row('Uptime', dur(s.uptime));
+  if (!$('p-cog').classList.contains('show')) { $('lat').value = s.lat; $('lon').value = s.lon; $('qf').value = s.qf; }
+
+  $('powerinfo').innerHTML = '<p class="note">Chinampa runs on mains power; the clock (RTC) has its own backup battery.</p>' +
+    row('RTC battery', s.power.rtc.toFixed(2) + ' V ' + (s.power.rtc > 2.5 ? '<b style="color:var(--green)">ok</b>' : '<b style="color:var(--red)">replace</b>')) +
+    row('Board temperature', s.power.temp + ' °C') + row('Last boot', esc(s.diag.boot)) + row('Uptime', dur(s.uptime));
+
+  var d = s.diag;
+  $('diaginfo').innerHTML = '<div class="sect" style="margin-top:0">Device</div>' + row('Uptime', dur(s.uptime)) + row('Last boot reason', esc(d.boot)) +
+    row('Last crash', esc(d.crash || 'none')) + row('Free memory', Math.round(d.heap / 1024) + ' KB (lowest ' + Math.round(d.minHeap / 1024) + ' KB)') +
+    '<div class="sect">Sump WiFi</div>' + row('Signal', s.wifiUp ? s.rssi + ' dBm' : 'down for ' + d.wifiDown + ' s') + row('Drops / reconnects since boot', d.wifiDrops + ' / ' + d.wifiReconnects) +
+    row('Sump pulls failing in a row', d.pullFails) + row('Odd sump records thrown away', d.sumpRejects) +
+    '<div class="sect">LoRa</div>' + row('Radio', s.lora ? 'on' : 'off') + row('Noise floor', d.noise.toFixed(0) + ' dBm') +
+    '<div class="sect">Data age</div>' + row('Fish tank', ago(s.fish.age) + ' (stale after ' + s.fish.stale + ' s)') + row('Sump', ago(s.sump.age) + ' (stale after ' + s.sump.stale + ' s)');
+  // "fishNoise=0.5 sumpNoise=0.3 ... | followMin=1.00cm ..." -> rows
+  $('learned').innerHTML = d.learned.replace(/\|/g, ' ').split(/\s+/).filter(function(x) { return x; }).map(function(x) {
+    var i = x.indexOf('='); return i > 0 ? row(x.slice(0, i), esc(x.slice(i + 1))) : '<div class="note">' + esc(x) + '</div>';
+  }).join('');
+}
+
+function poll() {
+  var x = new XMLHttpRequest();
+  x.open('GET', '/api/state'); x.timeout = 8000;
+  x.onload = function() {
+    if (x.status != 200) return fail();
+    try { S = JSON.parse(x.responseText); } catch (e) { return fail(); }
+    failures = 0; $('offline').style.display = 'none'; render();
+  };
+  x.onerror = x.ontimeout = fail;
+  x.send();
+}
+function fail() { if (++failures >= 2) $('offline').style.display = 'block'; }
+
+function action(params, msgEl, done) {
+  var body = Object.keys(params).map(function(k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/action'); x.timeout = 8000;
+  x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+  x.onload = function() {
+    var r = {}; try { r = JSON.parse(x.responseText); } catch (e) {}
+    if (msgEl) msgEl.textContent = x.status == 200 && r.ok ? (r.msg || 'Done') : 'Failed: ' + (r.msg || x.status);
+    if (done) done(x.status == 200 && r.ok);
+    setTimeout(poll, 1500);
+  };
+  x.onerror = x.ontimeout = function() { if (msgEl) msgEl.textContent = 'Chinampa did not answer - try again'; if (done) done(false); };
+  x.send(body);
+}
+
+function clearPause() {
+  if (!confirm('Clear the pause?\n\nThe pump and solenoid go back to automatic. Only do this once the fish tank sensor, the solenoid and the pump have been checked - if the cause is still there it will pause again.')) return;
+  var b = $('clearpause'); b.disabled = true; $('pausemsg').textContent = 'Sending...';
+  action({'do':'clearpause'}, $('pausemsg'), function(ok) { if (!ok) b.disabled = false; });
+}
+
+// GPS: decimal (-37.17139) or degrees minutes seconds (37°10′17″ S, 37 10 17 S)
+function parseCoord(txt, neg) {
+  var t = String(txt).trim().toUpperCase(); if (!t) return NaN;
+  var sign = 1;
+  if (/[SW]/.test(t)) sign = -1; t = t.replace(/[NSEW]/g, ' ');
+  var n = t.replace(/[°′″'"]/g, ' ').trim().split(/\s+/).map(parseFloat);
+  if (n.some(isNaN)) return NaN;
+  var v = Math.abs(n[0]) + (n[1] || 0) / 60 + (n[2] || 0) / 3600;
+  if (n[0] < 0) sign = -1;
+  return sign * v;
+}
+function gpsPreview() {
+  var la = parseCoord($('lat').value), lo = parseCoord($('lon').value);
+  $('gpsprev').textContent = (isNaN(la) || isNaN(lo)) ? 'not a valid position' : 'saves as ' + la.toFixed(6) + ', ' + lo.toFixed(6);
+  return [la, lo];
+}
+
+function toggle(id) {
+  ['p-cog', 'p-bolt', 'p-diag'].forEach(function(p) { $(p).classList.toggle('show', p == id && !$(p).classList.contains('show')); });
+  window.scrollTo(0, 0);
+}
+$('cog').onclick = function() { toggle('p-cog'); };
+$('bolt').onclick = function() { toggle('p-bolt'); };
+$('diag').onclick = function() { toggle('p-diag'); };
+Array.prototype.forEach.call(document.querySelectorAll('.close'), function(b) { b.onclick = function() { toggle(''); }; });
+$('lat').oninput = $('lon').oninput = gpsPreview;
+$('savegps').onclick = function() {
+  var p = gpsPreview();
+  if (isNaN(p[0]) || isNaN(p[1]) || Math.abs(p[0]) > 90 || Math.abs(p[1]) > 180) { $('cogmsg').textContent = 'Check the latitude and longitude'; return; }
+  action({'do':'setgps', lat:p[0].toFixed(6), lon:p[1].toFixed(6)}, $('cogmsg'));
+};
+$('saveqf').onclick = function() {
+  var q = parseFloat($('qf').value);
+  if (!(q > 0)) { $('cogmsg').textContent = 'qFactor must be a positive number'; return; }
+  action({'do':'setqfactor', q:q}, $('cogmsg'));
+};
+$('testalert').onclick = function() {
+  if (!confirm('Send a 5 minute test alert (code 14) to the Emergency Channel?')) return;
+  action({'do':'testalert'}, $('diagmsg'));
+};
+$('loadlog').onclick = function() {
+  var x = new XMLHttpRequest();
+  x.open('GET', '/api/log'); x.timeout = 10000;
+  x.onload = function() { $('log').style.display = 'block'; $('log').textContent = x.responseText || '(empty)'; $('log').scrollTop = $('log').scrollHeight; };
+  x.onerror = x.ontimeout = function() { $('diagmsg').textContent = 'Could not read the event log'; };
+  x.send();
+};
+
+poll();
+setInterval(poll, 5000);
+</script>
+</body>
+</html>
