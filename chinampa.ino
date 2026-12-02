@@ -118,7 +118,9 @@ const uint32_t FIRMWARE_BUILD = VitalSignsTracker::buildStamp(__DATE__, __TIME__
 //     no longer writes leds[9]-[13] (past the end of the 8-LED array).
 //     2026-12-02: fish sensor plausibility (alerts 16/17, see "Fish sensor plausibility") - a fish reading that
 //     says the tank got fuller while the pump was off is not believed (condensation on the ultrasonic sensor).
-const int firmwareVersion = 8;
+// 9 = 2026-12-02: alerts 6-9 send a record when they start and end, not every 5 s (Chinampa was deaf to FISHTANK's
+//     LoRa a quarter of the time in them - fish data went stale).
+const int firmwareVersion = 9;
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 #define VITAL_SIGNS_GAP_MS 1000                          // after the data packet, so Annabelle has read it
 #define VITAL_SIGNS_INTERVAL_MS (10UL * 60UL * 1000UL)
@@ -1689,18 +1691,22 @@ void readSensorData() {
     sumpOverMaxLogged = false;
   }
 
-
-if (chinampaData.secondsSinceLastFishTankData < chinampaData.fishTankStaleDataSeconds && 
+// Alerts 6-9 send a record when they START (2026-12-02). Before, each block sent when "alertcode != 6/7/8/9" - but
+// alertcode is reset to 0/99 at the top of every cycle, so that was always true: in these alerts Chinampa sent its
+// 248-byte record (~1.2 s on air) every 5 s, and was deaf to FISHTANK's packets a quarter of the time or more -
+// 2 Dec 09:00-11:00 (alert 6) fish data went stale (alert 1) again and again. Now each remembers whether it was
+// on in the previous cycle.
+static bool lowWaterWas = false, fishNoReadingWas = false, sumpNoReadingWas = false, bothNoReadingWas = false;
+bool lowWaterNow = chinampaData.secondsSinceLastFishTankData < chinampaData.fishTankStaleDataSeconds &&
     chinampaData.secondsSinceLastSumpTroughData < chinampaData.sumpTroughStaleDataSeconds &&
     chinampaData.sumpTroughMeasuredHeight >= (chinampaData.sumpTroughHeight - chinampaData.minimumSumpTroughLevel) &&
-    chinampaData.fishTankMeasuredHeight >= (chinampaData.fishTankHeight - chinampaData.minimumFishTankLevel)
-  ) {
-    if( chinampaData.alertcode != 6){
-      // because the system just detected
-      // that there is not enough water
-      // are about to turn it on sendMessage
-        sendAMessage=true;
-    }
+    chinampaData.fishTankMeasuredHeight >= (chinampaData.fishTankHeight - chinampaData.minimumFishTankLevel);
+bool fishNoReadingNow = chinampaData.fishTankMeasuredHeight == 0;
+bool sumpNoReadingNow = chinampaData.sumpTroughMeasuredHeight == 0;
+bool bothNoReadingNow = fishNoReadingNow && sumpNoReadingNow;
+
+if (lowWaterNow) {
+    if (!lowWaterWas) sendAMessage = true;   // the system just found there is not enough water
       chinampaData.alertstatus = true;
       chinampaData.alertcode = 6;
       leds[5] = CRGB(255, 0, 255);
@@ -1709,10 +1715,8 @@ if (chinampaData.secondsSinceLastFishTankData < chinampaData.fishTankStaleDataSe
 
 }
 
-if(chinampaData.fishTankMeasuredHeight==0){
-   if( chinampaData.alertcode != 7){
-        sendAMessage=true;
-    }
+if (fishNoReadingNow) {
+   if (!fishNoReadingWas) sendAMessage = true;
    chinampaData.alertstatus = true;
     chinampaData.alertcode = 7;
     leds[5] = CRGB(255, 0, 255);
@@ -1724,10 +1728,8 @@ if(chinampaData.fishTankMeasuredHeight==0){
     chinampaData.fishtankoutflowsolenoidrelaystatus = false;
 }
 
-if(chinampaData.sumpTroughMeasuredHeight==0){
-   if( chinampaData.alertcode != 8){
-        sendAMessage=true;
-    }
+if (sumpNoReadingNow) {
+   if (!sumpNoReadingWas) sendAMessage = true;
    chinampaData.alertstatus = true;
       chinampaData.alertcode = 8;
       leds[5] = CRGB(255, 0, 255);
@@ -1741,10 +1743,8 @@ if(chinampaData.sumpTroughMeasuredHeight==0){
 
 }
 
-if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeight==0){
-    if( chinampaData.alertcode != 9){
-        sendAMessage=true;
-    }
+if (bothNoReadingNow) {
+    if (!bothNoReadingWas) sendAMessage = true;
    chinampaData.alertstatus = true;
    
       chinampaData.alertcode = 9;
@@ -1758,6 +1758,13 @@ if(chinampaData.fishTankMeasuredHeight==0 && chinampaData.sumpTroughMeasuredHeig
 
 
 }
+// and once when one ends, so Annabelle sees it end
+if ((lowWaterWas && !lowWaterNow) || (fishNoReadingWas && !fishNoReadingNow) ||
+    (sumpNoReadingWas && !sumpNoReadingNow) || (bothNoReadingWas && !bothNoReadingNow)) sendAMessage = true;
+lowWaterWas = lowWaterNow;
+fishNoReadingWas = fishNoReadingNow;
+sumpNoReadingWas = sumpNoReadingNow;
+bothNoReadingWas = bothNoReadingNow;
 
   // ---- Fish sensor fault (2026-12-02, see "Fish sensor plausibility"): solenoid closed, pump off ----
   {
