@@ -120,7 +120,9 @@ const uint32_t FIRMWARE_BUILD = VitalSignsTracker::buildStamp(__DATE__, __TIME__
 //     says the tank got fuller while the pump was off is not believed (condensation on the ultrasonic sensor).
 // 9 = 2026-12-02: alerts 6-9 send a record when they start and end, not every 5 s (Chinampa was deaf to FISHTANK's
 //     LoRa a quarter of the time in them - fish data went stale).
-const int firmwareVersion = 10;
+// 11 = 2026-12-14: fish rule C - pump off, an over-full reading >= 2 x followMinCm() fuller than the emptiest reading
+//     believed since the pump went quiet is not believed (12 Dec 17:43 / 18:49 stuck 11.3 cm, 8 Dec 04:10).
+const int firmwareVersion = 11;
 #define FIRMWARE_BUILD_TIME __DATE__ " " __TIME__
 #define VITAL_SIGNS_GAP_MS 1000                          // after the data packet, so Annabelle has read it
 #define VITAL_SIGNS_INTERVAL_MS (10UL * 60UL * 1000UL)
@@ -564,6 +566,16 @@ uint32_t pumpOnMsSinceFish = 0;
 uint16_t fishPumpStopEvents = 0;           // since boot: the pump stopped on the estimate, before a reading said full
 bool fishSuspectAfterPump = false;         // the readings not believed now came after the pump ran unseen
 uint16_t fishDrainChecks = 0, fishDrainCheckPassed = 0;  // since boot
+// Rule C (2026-12-12, v11): with the pump off the tank can only lose water, so an over-full reading clearly fuller than
+// the emptiest reading believed since the pump stopped is the sensor - whatever the median of the trusted readings
+// says. 12 Dec 18:21 a stuck 11.3 cm landed while the pump ran (4.4 cm, under the jump limit) and was trusted; then
+// the sensor hopped 11.3/12.2 <-> 14.6/15.8, the median of the trusted readings sank under the maximum, rule B no
+// longer applied, and at 18:50 Chinampa (v9) believed 11.3 and drained the tank for 8 min. Rule C would have caught
+// 12.2 at 18:31 (14.6 had been seen at 18:22, pump off since ~18:19). Margin 2 x followMinCm() because readings jitter
+// 2-3 cm during drains. Replay 13 Nov - 14 Dec (claude/replay_20261212/replay_v11.py 2q): 32 more not-believed spells
+// (9 faults), all condensation/stuck values v10 believed (22 Nov 16:46 12.7 with the tank at 38-39, 8 Dec 04:10 2.5 h of
+// 9.7-12.4 with the tank at 21-24, 12 Dec 17:43 and 18:49 11.3); the real overfills 11 Dec 15:58 / 12 Dec 09:39 unchanged.
+float fishEmptiestSincePumpOff = 0;        // 0 = none yet (reset while the pump runs)
 
 // the solenoid may stay open in a fish sensor suspect/fault: the drain check above is still running
 bool fishDrainCheckOpen() {
@@ -641,6 +653,12 @@ int fishReadingVerdict(float v, String &why) {
       return FISH_VERDICT_NOT_BELIEVED;
     }
   }
+  // C (v11): fuller than the emptiest reading believed since the pump stopped
+  if (overFull && pumpQuiet && fishEmptiestSincePumpOff > 0 && fishEmptiestSincePumpOff - v >= 2 * followMinCm()) {
+    why = String(fishEmptiestSincePumpOff - v, 1) + " cm fuller than " + String(fishEmptiestSincePumpOff, 1) +
+          ", already seen since the pump stopped (pump off: the tank can only lose water)";
+    return FISH_VERDICT_NOT_BELIEVED;
+  }
   if (!pumpQuiet) return fishSuspectSinceMs != 0 ? FISH_VERDICT_NONE : FISH_VERDICT_OK;  // the pump may really have filled it
   if (fishSuspectSinceMs == 0 && pauseCode == 0) {
     // the p99.5 of the step, a slow stochastic quantile (0.05 cm per reading)
@@ -679,6 +697,9 @@ float acceptFishReading(float v) {
     fishSuspectAfterPump = false;
     fishSuspectReadings = 0;
     fishFault = false;
+    // only once the pump is quiet: a reading landing in the first 2 min after the stop may be an old, pre-fill one
+    if (v > 0 && !chinampaData.pumprelaystatus && millis() - lastPumpOnMs >= FISH_PUMP_QUIET_MS && v > fishEmptiestSincePumpOff)
+      fishEmptiestSincePumpOff = v;
     if (v > 0) addFishTrusted(v);
     return v;
   }
@@ -722,6 +743,7 @@ void clearFishFault(const String &who) {
   fishFault = false;
   fishSuspectAfterPump = false;
   fishTrustedCount = 0;
+  fishEmptiestSincePumpOff = 0;
 }
 
 String learnedReport() {
@@ -734,7 +756,8 @@ String learnedReport() {
          " | fishStep=" + String(fishStepCm, 2) + "cm fishJumpLimit=" + String(fishJumpLimitCm(), 1) + "cm" +
          " | fillP90=" + String(fishFillP90, 2) + "cm/min fillP99=" + String(fishFillP99, 2) + "cm/min estimate=" +
          String(fishLevelEstimateCm(), 1) + "cm early pump stops=" + String(fishPumpStopEvents) + " drain checks=" + String(fishDrainCheckPassed) +
-         "/" + String(fishDrainChecks) + " real" + (fishDrainCheckOpen() ? " (one running)" : "");
+         "/" + String(fishDrainChecks) + " real" + (fishDrainCheckOpen() ? " (one running)" : "") +
+         " | fishEmptiestSincePumpOff=" + String(fishEmptiestSincePumpOff, 1) + "cm";
 }
 uint8_t currentFunctionValue = 10;
 
@@ -1914,6 +1937,7 @@ bothNoReadingWas = bothNoReadingNow;
     }
     lastFishFaultCode = code;
   }
+  if (chinampaData.pumprelaystatus) fishEmptiestSincePumpOff = 0;   // rule C: "since the pump stopped" starts again
   if (chinampaData.pumprelaystatus) lastPumpOnMs = millis();
   // pump-on time since the trusted / last fish reading (see fishLevelEstimateCm and the plausibility rules): the
   // pump state set in the previous cycle ran for the time since it
@@ -2740,7 +2764,7 @@ void setup() {
   secretManager.getChinampaParameters(fishq);
   chinampaData.fishtankoutQFactor = fishq;
   loadPauseSettings();  // a system pause survives a reboot (2026-11-23)
-  loadLearned();        // the learned spill-protection limits
+  loadLearned();             // the learned spill-protection limits
   pinMode(FISH_TANK_OUTFLOW_FLOW_METER, INPUT_PULLUP);
   flowMeterPulseCount = 0;
   chinampaData.fishtankoutflowflowRate = 0.0;
